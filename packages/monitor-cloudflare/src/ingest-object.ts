@@ -4752,18 +4752,14 @@ export class MonitorIngest
     }
 
     /**
-     * The `fetch` every own-DID declaration push goes out through:
-     * endpoint, method, headers (`Topic` included) and body exactly as
-     * core `deliverPush` built them. The default is the global `fetch`. A
-     * deployment overrides it when a push service is not reachable by a
-     * public fetch from this Worker (Cloudflare does not deliver a
-     * Worker's fetch to a route on the same zone), and sends that origin
-     * through a service binding instead, calling it as a method on the
-     * binding (`env.X.fetch(input, init)`), never extracted: an extracted
-     * binding `fetch` throws "Illegal invocation". The hook is always
-     * called with `this` as this object, so an override can read
-     * `this.env`. A throw is caught and logged by
-     * `deliverDeclarationPush` like any failed fetch.
+     * (PMRObject and MonitorIngest both have this same hook.)
+     * The `fetch` every Web Push delivery from this object goes out
+     * through: endpoint, method, headers and body exactly as core
+     * `deliverPush` built them.
+     *
+     * Cloudflare does not deliver a Worker's fetch to a route on the same zone
+     * so we can send the origin through a service binding instead, calling
+     * it as a method on the binding.
      */
     protected pushFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
         return fetch(input, init)
