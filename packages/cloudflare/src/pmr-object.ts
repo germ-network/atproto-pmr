@@ -243,6 +243,20 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
     private lastSummaryNudgeAtMs = 0
     private summaryTrailingPending = false
 
+    /**
+     * (PMRObject and MonitorIngest both have this same hook.)
+     * The `fetch` every Web Push delivery from this object goes out
+     * through: endpoint, method, headers and body exactly as core
+     * `deliverPush` built them.
+     *
+     * Cloudflare does not deliver a Worker's fetch to a route on the same zone
+     * so we can send the origin through a service binding instead, calling
+     * it as a method on the binding.
+     */
+    protected pushFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        return fetch(input, init)
+    }
+
     constructor(ctx: DurableObjectState, env: PMREnv) {
         super(ctx, env)
         this.db = ctx.storage
@@ -431,7 +445,11 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
         // same base-wide-misconfiguration class this logging exists to
         // catch, so it has to be inside the guard too.
         try {
-            const sender = webPushSender(this.env)
+            // An arrow, so every push goes through `pushFetch`, called with
+            // `this` as this object (an override reads `this.env`).
+            const sender = webPushSender(this.env, (input, init) =>
+                this.pushFetch(input, init)
+            )
             if (sender === null) return
 
             const plaintext = buildMessagePushPayload({

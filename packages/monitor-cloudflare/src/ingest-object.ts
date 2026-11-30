@@ -4751,6 +4751,20 @@ export class MonitorIngest
         return Promise.resolve()
     }
 
+    /**
+     * (PMRObject and MonitorIngest both have this same hook.)
+     * The `fetch` every Web Push delivery from this object goes out
+     * through: endpoint, method, headers and body exactly as core
+     * `deliverPush` built them.
+     *
+     * Cloudflare does not deliver a Worker's fetch to a route on the same zone
+     * so we can send the origin through a service binding instead, calling
+     * it as a method on the binding.
+     */
+    protected pushFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        return fetch(input, init)
+    }
+
     private async reportSummaryInputs(change: SummaryInputsChange): Promise<void> {
         try {
             await this.onSummaryInputsChanged(change)
@@ -4824,7 +4838,11 @@ export class MonitorIngest
     private async deliverDeclarationPush(did: string, hint?: DeclarationPushHint): Promise<void> {
         try {
             const registrations = kvMonitorRegistrationStore(this.env)
-            const sender = monitorWebPushSender(this.env)
+            // An arrow, so every push goes through `pushFetch`, called with
+            // `this` as this object (an override reads `this.env`).
+            const sender = monitorWebPushSender(this.env, (input, init) =>
+                this.pushFetch(input, init)
+            )
             if (registrations === null || sender === null) return
 
             const result = await pushDeclarationChange(did, { registrations, sender }, hint)
