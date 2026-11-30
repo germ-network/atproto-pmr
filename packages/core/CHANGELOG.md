@@ -1,5 +1,13 @@
 # @germ-network/atproto-pmr-core
 
+## 0.10.0
+
+### Minor Changes
+
+- [#116](https://github.com/germ-network/atproto-pmr/pull/116) [`c80f3db`](https://github.com/germ-network/atproto-pmr/commit/c80f3dbd2b6f25fb1988c08b80644a8412962324) Thanks [@anna-germ](https://github.com/anna-germ)! - Fix: in v0.9.0 and earlier, Web Push sent by the Cloudflare packages' senders did not leave the Worker. `deliverPush` called the injected `fetchImpl` as a method of its options object, and workerd throws "Illegal invocation" when its global `fetch` is called that way. `deliverPush` now calls it as a plain function.
+
+  New `pushFetch` hook on `PMRObject` and `MonitorIngest`: every Web Push delivery goes out through it. The default is the global `fetch`. Override it when a push service cannot be reached by a public fetch from the Worker, for example a route on the Worker's own zone, which can be reached through a service binding instead. It is called with `this` as the object. An override that uses a service binding calls its `fetch` as a method on the binding (`env.X.fetch(input, init)`), never extracted, because an extracted binding `fetch` throws "Illegal invocation".
+
 ## 0.9.0
 
 ### Minor Changes
