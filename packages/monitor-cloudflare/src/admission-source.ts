@@ -15,10 +15,16 @@ import { d1SenderGraphReader } from "./sender-graph-reader"
  * is built without a direct fetch. Graph reads go through a D1 session that
  * may be served by a replica. The recipient's policies come from its snapshot with no
  * re-check of a stale one, which would call the ingest object on every put.
+ *
+ * `session` defaults to `first-unconstrained`. A caller judging right after
+ * a graph write it was told of (`releaseAdmittedRequests` on a summary
+ * nudge) passes `first-primary`, so a replica that lags the write cannot
+ * read the old verdict.
  */
 export function d1AdmissionSource(deps: {
     db: D1Database
     snapshots: Omit<SnapshotPolicySourceDeps, "recheck">
+    session?: D1SessionConstraint
 }): AdmissionSource {
     // Stripped at runtime too: a caller that casts a recheck in must not reach the ingest object.
     const { recheck: _recheck, ...snapshots } = deps.snapshots as SnapshotPolicySourceDeps
@@ -26,7 +32,7 @@ export function d1AdmissionSource(deps: {
     return {
         async admission(sender, recipient) {
             // One session per read: its bookmark must not be shared across requests.
-            const graph = d1SenderGraphReader(deps.db.withSession("first-unconstrained"))
+            const graph = d1SenderGraphReader(deps.db.withSession(deps.session ?? "first-unconstrained"))
             return admissionOf(await computeCanMessage(sender, recipient, { policies, graph }))
         },
     }

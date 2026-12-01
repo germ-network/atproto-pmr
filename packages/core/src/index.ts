@@ -212,6 +212,16 @@ export {
     type AuthenticatedPutOutcome,
 } from "./authenticated-put"
 
+// Moving held request entries once the recipient admits their sender.
+export {
+    releaseAdmittedRequests,
+    RELEASE_MAX_SENDERS,
+    RELEASE_PAGE_SIZE,
+    type ReleaseAdmittedDeps,
+    type ReleaseAdmittedOptions,
+    type ReleaseAdmittedResult,
+} from "./release-admitted"
+
 // Holding a put whose sender just published a declaration the monitor has not settled.
 export {
     admitToHold,

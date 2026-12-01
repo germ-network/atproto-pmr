@@ -1185,7 +1185,15 @@ sender holding request entries, those entries move into the sender's pair
 mailbox ahead of the new put, oldest first, as far as the pair mailbox's
 capacity allows; the rest stay in the request mailbox. Moved entries are
 delivered as the admitted put is. A move keeps each entry's id, body and
-fields. One sender can hold a pair mailbox and a request mailbox at once,
+fields.
+
+A verdict can also turn `yes` with no further put: the recipient's graph
+becomes served, so a `block-unknown` or `graph-incomplete` resolves, or the
+recipient follows the sender. A relay SHOULD then re-judge the recipient's
+held senders and move each admitted sender's entries the same way, live and
+with one push per sender, rather than leave them until the sender's next put
+or the device's next drain. The wake is the admission's, never the request
+entry's: a sender the recipient does not admit still never wakes it. One sender can hold a pair mailbox and a request mailbox at once,
 since admission is per put; a message id names one entry in exactly one of
 them, and the listing shows only the request entries.
 

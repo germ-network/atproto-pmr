@@ -778,6 +778,19 @@ export interface PMRStore {
     requestMailboxes(cursor: string | null, limit: number): Promise<RequestMailboxesPage>
 
     /**
+     * Moves `key`'s held request entries into its pair mailbox, opening it,
+     * as a `yes` put does: oldest first, ids and fields kept, as many as fit
+     * under the pair capacity; the rest stay held. Returns the moved refs,
+     * empty when nothing is held, nothing fits, or the sender is blocked.
+     *
+     * For a sender the recipient's policy now admits with no put in hand
+     * (`releaseAdmittedRequests`); the caller has judged the verdict. Moves
+     * no body. OPTIONAL: an adapter that omits it leaves held entries for the
+     * sender's next admitted put.
+     */
+    promoteRequest?(key: PairMailboxKey, nowSeconds: number): Promise<MessageRef[]>
+
+    /**
      * Blocking is reversible — the pair-mailbox counterpart of
      * close/reopen on a grant address — and a blocked sender is never told.
      * The behavior this switches on comes from `SyntheticBehavior`.

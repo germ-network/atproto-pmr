@@ -1242,6 +1242,35 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
     }
 
     /**
+     * Move `key`'s held request entries into its pair mailbox once the
+     * recipient admits the sender with no put in hand, as `admit` moves them
+     * ahead of a yes put: oldest first, as many as fit, the rest held. A
+     * blocked sender has nothing held (`block` releases it). Held entries
+     * already carry their pair generation and hint, so they move unchanged.
+     * A held proof past its retention expires first, as a put's would, and
+     * a request-only sender's entries go with it: nothing moves.
+     * Storage only, so the reads and writes are one atomic step.
+     */
+    async promoteRequest(key: PairMailboxKey, nowSeconds: number): Promise<MessageRef[]> {
+        if ((await this.db.get(syntheticKey(key))) !== undefined) return []
+        const requests = (await this.db.get<HeldRef[]>(requestKey(key))) ?? []
+        if (requests.length === 0) return []
+        const queue = (await this.db.get<MessageRef[]>(mailboxKey(key))) ?? []
+        const proof = await this.db.get<StoredPairEvidence>(pairEvidenceKey(key))
+        if (proof !== undefined && proof.car.byteLength > 0 && proof.expiresAt <= nowSeconds) {
+            const hadMailbox = (await this.db.get(mailboxKey(key))) !== undefined
+            await this.expireProof(key, hadMailbox)
+            if (!hadMailbox) return []
+        }
+        const room = this.capacity() - queue.length
+        if (room <= 0) return []
+        const moved = requests.slice(0, room).map(unheld)
+        await this.db.put(mailboxKey(key), [...queue, ...moved])
+        await this.writeRequest(key, requests, requests.slice(moved.length))
+        return moved
+    }
+
+    /**
      * Reconnect-drain's primitive. `startAfter` gives cursor semantics for
      * free from the underlying storage — `nextCursor` is just the last raw
      * key on this page, independent of how many entries survived the
