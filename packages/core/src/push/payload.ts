@@ -60,7 +60,8 @@ export function buildDeclarationPushPayload(hint?: DeclarationPushHint): Uint8Ar
 export interface BuildMessagePushPayloadOptions {
     key: MailboxKey
     ref: MessageRef
-    message: Uint8Array
+    /** The body, or null when it cannot be read (not yet written): the pointer-only form is sent. */
+    message: Uint8Array | null
     /** The push service's payload ceiling, in bytes — the same value passed to `sealPushPayload`. */
     maxSealedBytes: number
 }
@@ -70,7 +71,8 @@ export interface BuildMessagePushPayloadOptions {
  * (reusing `messageEntryFields`'s exact field vocabulary — the same one
  * `#delivery` and REST catch-up already use, so a push carries a
  * byte-identical shape to every other delivery path) when it fits within
- * `maxSealedBytes` once sealed, or a pointer-only form when it doesn't.
+ * `maxSealedBytes` once sealed, or a pointer-only form when it doesn't or
+ * there is no body in hand.
  *
  * Compares against `SEAL_OVERHEAD_BYTES` directly rather than attempting a
  * seal and catching `PushPayloadTooLargeError`, so the fallback decision
@@ -79,13 +81,15 @@ export interface BuildMessagePushPayloadOptions {
 export function buildMessagePushPayload(
     opts: BuildMessagePushPayloadOptions
 ): Uint8Array {
-    const full = new Map<string, CoseValue>([
-        ["t", "m"],
-        ...messageEntryFields(opts.key, opts.ref, opts.message),
-    ])
-    const fullBytes = encodeCose(full)
-    if (fullBytes.byteLength + SEAL_OVERHEAD_BYTES <= opts.maxSealedBytes) {
-        return fullBytes
+    if (opts.message !== null) {
+        const full = new Map<string, CoseValue>([
+            ["t", "m"],
+            ...messageEntryFields(opts.key, opts.ref, opts.message),
+        ])
+        const fullBytes = encodeCose(full)
+        if (fullBytes.byteLength + SEAL_OVERHEAD_BYTES <= opts.maxSealedBytes) {
+            return fullBytes
+        }
     }
 
     const pointerOnly = new Map<string, CoseValue>([

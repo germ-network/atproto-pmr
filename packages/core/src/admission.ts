@@ -35,6 +35,12 @@ export type Admission =
  */
 export interface AdmissionSource {
     admission(sender: string, recipient: string): Promise<Admission>
+    /**
+     * `admission` for many senders to one recipient in one read, for
+     * re-judging the senders held for a recipient. A sender missing from the
+     * map is judged unknown. Optional: without it each sender is read alone.
+     */
+    admissionsFrom?(senders: readonly string[], recipient: string): Promise<Map<string, Admission>>
 }
 
 /**
@@ -73,6 +79,47 @@ export async function admissionOrUnavailable(
     } finally {
         cancel()
     }
+}
+
+/** How long a batched re-judge waits for its verdicts; past it, the whole batch is unknown. */
+export const BATCH_ADMISSION_DEADLINE_MS = 5_000
+
+/**
+ * The verdict for each of `senders` to `recipient`: `admissionsFrom` when the
+ * source has it, under one deadline, else `admissionOrUnavailable` per sender.
+ * Never throws; a sender with no verdict in time is
+ * unknown[`ADMISSION_UNAVAILABLE`].
+ */
+export async function admissionsOrUnavailable(
+    source: AdmissionSource,
+    senders: readonly string[],
+    recipient: string,
+    deadlineMs: number = BATCH_ADMISSION_DEADLINE_MS
+): Promise<Map<string, Admission>> {
+    const unavailable: Admission = { verdict: "unknown", why: [ADMISSION_UNAVAILABLE] }
+    const out = new Map<string, Admission>()
+    if (source.admissionsFrom === undefined) {
+        for (const sender of senders) out.set(sender, await admissionOrUnavailable(source, sender, recipient))
+        return out
+    }
+    let cancel = () => {}
+    const deadline = new Promise<Map<string, Admission>>((resolve) => {
+        const timer = setTimeout(() => resolve(new Map()), deadlineMs)
+        cancel = () => clearTimeout(timer)
+    })
+    let read: Map<string, Admission>
+    try {
+        read = await Promise.race([
+            source.admissionsFrom(senders, recipient).catch(() => new Map<string, Admission>()),
+            deadline,
+        ])
+    } catch {
+        read = new Map()
+    } finally {
+        cancel()
+    }
+    for (const sender of senders) out.set(sender, read.get(sender) ?? unavailable)
+    return out
 }
 
 /** Unknown reason when the relay holds no declaration snapshot for the recipient. */

@@ -1,11 +1,13 @@
 import {
     admissionOf,
     computeCanMessage,
+    computeCanMessageToRecipient,
+    type Admission,
     snapshotPolicySource,
     type AdmissionSource,
     type SnapshotPolicySourceDeps,
 } from "@germ-network/atproto-pmr-core"
-import { d1SenderGraphReader } from "./sender-graph-reader"
+import { d1RecipientGraphReader, d1SenderGraphReader } from "./sender-graph-reader"
 
 /**
  * Receive-time admission for a relay Worker bound to the monitor's D1 and
@@ -16,10 +18,12 @@ import { d1SenderGraphReader } from "./sender-graph-reader"
  * may be served by a replica. The recipient's policies come from its snapshot with no
  * re-check of a stale one, which would call the ingest object on every put.
  *
+ * `admissionsFrom` judges many senders to one recipient with one policy read
+ * and one D1 batch per chunk of senders.
+ *
  * `session` defaults to `first-unconstrained`. A caller judging right after
- * a graph write it was told of (`releaseAdmittedRequests` on a summary
- * nudge) passes `first-primary`, so a replica that lags the write cannot
- * read the old verdict.
+ * a graph write it was told of (a request release) passes `first-primary`,
+ * so a replica that lags the write cannot read the old verdict.
  */
 export function d1AdmissionSource(deps: {
     db: D1Database
@@ -34,6 +38,13 @@ export function d1AdmissionSource(deps: {
             // One session per read: its bookmark must not be shared across requests.
             const graph = d1SenderGraphReader(deps.db.withSession(deps.session ?? "first-unconstrained"))
             return admissionOf(await computeCanMessage(sender, recipient, { policies, graph }))
+        },
+        async admissionsFrom(senders, recipient) {
+            const graph = d1RecipientGraphReader(deps.db.withSession(deps.session ?? "first-unconstrained"))
+            const verdicts = await computeCanMessageToRecipient(recipient, senders, { policies, graph })
+            const out = new Map<string, Admission>()
+            for (const sender of senders) out.set(sender, admissionOf(verdicts.get(sender) ?? null))
+            return out
         },
     }
 }

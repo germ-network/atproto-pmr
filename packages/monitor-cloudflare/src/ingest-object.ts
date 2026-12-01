@@ -179,6 +179,7 @@ import { FIREHOSE_COVERAGE_KEY } from "./firehose-coverage-store"
 import { kvMonitorRegistrationStore } from "./registration-store"
 import { kvSigningKeyCache } from "./signing-key-store"
 import { kvSnapshotStore } from "./snapshot-store"
+import { requestReleaseTracking, type RequestReleaseCause } from "./request-release"
 import { summaryInputTracking, type SummaryInputsChange } from "./summary-inputs"
 import { boundedErrorName, errorKind } from "./log-safe"
 
@@ -4024,8 +4025,11 @@ export class MonitorIngest
      */
     private async runGraphSteps(): Promise<void> {
         const budget = statementBudget(this.envInt(this.env.GRAPH_STATEMENT_BUDGET, 1000))
-        const edges = summaryInputTracking(d1FollowEdgeWriter(this.env.graph!, budget), (change) =>
-            this.reportSummaryInputs(change)
+        const edges = summaryInputTracking(
+            requestReleaseTracking(d1FollowEdgeWriter(this.env.graph!, budget), (owners) =>
+                this.reportRequestRelease(owners, "graph")
+            ),
+            (change) => this.reportSummaryInputs(change)
         )
         const blocks = d1BlockEdgeWriter(this.env.graph!, budget)
         const deps = { index: this, listings: this, edges, nowMs: () => Date.now(), budget }
@@ -4752,6 +4756,33 @@ export class MonitorIngest
     }
 
     /**
+     * Some owners' verdicts may now admit a sender held in their request
+     * mailboxes. `graph`: their graph became served, or they followed
+     * someone (`requestReleaseTracking`), reported after the D1 write
+     * commits. `declaration`: their own declaration changed, so their policy
+     * may now admit; the policy is read from the record snapshot store, so a
+     * deployment should let that write propagate before releasing. It only
+     * reports: a deployment hands the owners, away from this object, to their
+     * relay registrations (`PMRObject.releaseAdmitted`), keeping served,
+     * registered ones. A throw is logged and does not undo the write. No-op
+     * by default.
+     */
+    protected onRequestReleaseOwners(
+        _owners: readonly string[],
+        _cause: RequestReleaseCause
+    ): Promise<void> {
+        return Promise.resolve()
+    }
+
+    private async reportRequestRelease(owners: readonly string[], cause: RequestReleaseCause): Promise<void> {
+        try {
+            await this.onRequestReleaseOwners(owners, cause)
+        } catch (error) {
+            console.error("monitor: request release report failed", errorKind(error))
+        }
+    }
+
+    /**
      * (PMRObject and MonitorIngest both have this same hook.)
      * The `fetch` every Web Push delivery from this object goes out
      * through: endpoint, method, headers and body exactly as core
@@ -4898,6 +4929,7 @@ export class MonitorIngest
                     await this.onChange(did, rev, hint)
                 } finally {
                     await this.reportSummaryInputs({ dids: [did], owners: [] })
+                    await this.reportRequestRelease([did], "declaration")
                 }
             },
             onSettled: (did, settled) => this.onSettled(did, settled),

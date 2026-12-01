@@ -1,23 +1,35 @@
-import { admissionOrUnavailable, type AdmissionSource } from "./admission.js"
-import type { BodyStore, Locator, MessageRef, PairMailboxKey, PMRStore } from "./storage.js"
+import { admissionsOrUnavailable, type AdmissionSource } from "./admission.js"
+import { deliverInOrder } from "./authenticated-put.js"
+import type { BodyStore, PairMailboxKey, PMRStore, PromoteResult } from "./storage.js"
 
-/** Request mailboxes read per page while releasing. */
+/** Held senders judged per page: one batched verdict read each. */
 export const RELEASE_PAGE_SIZE = 50
 
-/** Senders judged in one call: a bound on the admission reads a single call makes. */
-export const RELEASE_MAX_SENDERS = 100
+/** Held senders one call judges at most; the rest wait for its `nextCursor`. */
+export const RELEASE_MAX_SENDERS = 200
+
+/**
+ * How long an entry must have been held before a release moves it. A held
+ * put's body is written after its entry, to a store that may take this long
+ * to be readable everywhere; a device told of an entry whose body it cannot
+ * fetch drops it.
+ */
+export const RELEASE_SETTLE_SECONDS = 60
 
 export interface ReleaseAdmittedDeps {
-    store: (locator: Locator) => PMRStore
+    /** The recipient's own store. */
+    store: PMRStore
     bodies: Pick<BodyStore, "getBody">
     admission: AdmissionSource
 }
 
 export interface ReleaseAdmittedOptions {
-    /** Where the previous call stopped (its `nextCursor`); null or omitted starts from the first sender. */
+    /** Where an earlier call stopped (its `nextCursor`); omitted starts from the first held sender. */
     cursor?: string | null
     /** Defaults to {@link RELEASE_MAX_SENDERS}. */
     maxSenders?: number
+    /** Defaults to {@link RELEASE_SETTLE_SECONDS}. */
+    settleSeconds?: number
 }
 
 export interface ReleaseAdmittedResult {
@@ -25,43 +37,50 @@ export interface ReleaseAdmittedResult {
     judged: number
     /** Senders with at least one entry moved into their pair mailbox. */
     released: number
-    /**
-     * Where to resume when `maxSenders` stopped the call; null once it reached
-     * the last held sender, or when a listing read failed.
-     */
+    /** Where to resume when `maxSenders` stopped the call; null once it reached the last held sender or a listing read failed. */
     nextCursor: string | null
+    /**
+     * When an admitted sender's entries left behind for being too recent can
+     * move, in seconds; null when none were. Call again then: nothing else
+     * will move them before the sender's next put.
+     */
+    retryAt: number | null
 }
 
 /**
- * Re-judge the senders held in `recipientDID`'s request mailboxes, and move
+ * Re-judge the senders held in `recipientDID`'s request mailboxes and move
  * the entries of every sender the recipient now admits (`yes`) into that
- * sender's pair mailbox, as a `yes` put would. Each moved entry is delivered
- * live in queue order, and one push covers a sender's moved entries.
+ * sender's pair mailbox, as a `yes` put would. Moved entries are delivered
+ * live in queue order, with one push per sender.
  *
- * A request entry is otherwise moved only by the sender's next admitted put.
- * A verdict that turns `yes` with no further put (the recipient's graph
- * became served, or the recipient followed the sender) would leave the
- * entries held until the device's next drain; this is what releases them.
+ * A request entry otherwise moves only with the sender's next admitted put.
+ * A verdict can turn `yes` with no further put: the recipient's graph becomes
+ * served, resolving `block-unknown`, or the recipient follows the sender.
+ * Call this on those changes. Senders are judged a page at a time with
+ * `admissionsFrom` where the source has it, so one recipient's policy and
+ * graph are read once per page rather than once per sender.
  *
- * Call it when the recipient's verdicts may have changed. It is idempotent
- * and never throws: a failed read leaves the entries held, as before. A
- * caller that keeps `nextCursor` and passes it back judges every held sender
- * across calls, however many are held.
- * Anything but `yes` leaves a sender's entries where they are; a Bsky block
- * is mirrored by the sender's next put, as now.
+ * An entry moves only once it has been held `settleSeconds`, so its body is
+ * readable when the device is told of it; the call reports when the rest can
+ * move (`retryAt`).
+ *
+ * Idempotent, and never throws: a failed read leaves entries held. Anything
+ * but `yes` leaves a sender where it is, so a sender the recipient does not
+ * admit still never wakes the device; a Bsky block is mirrored by the
+ * sender's next put, as before.
  */
 export async function releaseAdmittedRequests(
     recipientDID: string,
-    locator: Locator,
     deps: ReleaseAdmittedDeps,
     nowSeconds: number,
     options: ReleaseAdmittedOptions = {}
 ): Promise<ReleaseAdmittedResult> {
+    const { store } = deps
     const maxSenders = options.maxSenders ?? RELEASE_MAX_SENDERS
-    const result: ReleaseAdmittedResult = { judged: 0, released: 0, nextCursor: null }
-    const store = deps.store(locator)
+    const settle = options.settleSeconds ?? RELEASE_SETTLE_SECONDS
+    const result: ReleaseAdmittedResult = { judged: 0, released: 0, nextCursor: null, retryAt: null }
     if (store.promoteRequest === undefined) return result
-    let cursor: string | null = options.cursor ?? null
+    let cursor = options.cursor ?? null
     do {
         if (result.judged >= maxSenders) {
             result.nextCursor = cursor
@@ -73,62 +92,44 @@ export async function releaseAdmittedRequests(
         } catch {
             return result
         }
-        for (const { key } of page.entries) {
-            result.judged += 1
-            const admission = await admissionOrUnavailable(deps.admission, key, recipientDID)
-            if (admission.verdict !== "yes") continue
-            let moved: MessageRef[]
-            try {
-                moved = await store.promoteRequest(key, nowSeconds)
-            } catch {
-                continue
+        const senders = page.entries.map((entry) => entry.key)
+        result.judged += senders.length
+        if (senders.length > 0) {
+            const admissions = await admissionsOrUnavailable(deps.admission, senders, recipientDID)
+            for (const sender of senders) {
+                if (admissions.get(sender)?.verdict !== "yes") continue
+                const promoted = await promoteAndDeliver(store, sender, deps.bodies, nowSeconds, nowSeconds - settle)
+                if (promoted.moved.length > 0) result.released += 1
+                if (promoted.waitingSince !== null) {
+                    const at = promoted.waitingSince + settle
+                    result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at)
+                }
             }
-            if (moved.length === 0) continue
-            result.released += 1
-            await deliverMoved(store, key, moved, deps.bodies)
         }
         cursor = page.nextCursor
     } while (cursor !== null)
     return result
 }
 
-/**
- * Live delivery of each moved entry in order, then one push for the newest.
- * Best effort, as a put's delivery is: the entries stay queued until acked.
- */
-async function deliverMoved(
+async function promoteAndDeliver(
     store: PMRStore,
-    key: PairMailboxKey,
-    moved: MessageRef[],
-    bodies: Pick<BodyStore, "getBody">
-): Promise<void> {
-    let last: { ref: MessageRef; body: Uint8Array } | null = null
-    for (const ref of moved) {
-        try {
-            const body = await bodyOf(bodies, ref.messageId)
-            if (body === null) continue
-            last = { ref, body }
-            await store.deliverLive?.(key, ref, body)
-        } catch {}
-    }
-    if (last === null) return
+    sender: PairMailboxKey,
+    bodies: Pick<BodyStore, "getBody">,
+    nowSeconds: number,
+    heldBefore: number
+): Promise<PromoteResult> {
+    let promoted: PromoteResult
     try {
-        await store.deliverPush?.(key, last.ref, last.body)
-    } catch {}
-}
-
-/** Reads of a moved entry's body before it counts as gone. */
-export const RELEASE_BODY_ATTEMPTS = 3
-const RELEASE_BODY_RETRY_MS = 250
-
-/**
- * A held put's body is written after its entry, so a release right behind
- * the put can move the entry first; a short retry lets that write land.
- */
-async function bodyOf(bodies: Pick<BodyStore, "getBody">, id: MessageRef["messageId"]): Promise<Uint8Array | null> {
-    for (let attempt = 1; ; attempt++) {
-        const body = await bodies.getBody(id)
-        if (body !== null || attempt >= RELEASE_BODY_ATTEMPTS) return body
-        await new Promise((resolve) => setTimeout(resolve, RELEASE_BODY_RETRY_MS))
+        promoted = await store.promoteRequest!(sender, nowSeconds, heldBefore)
+    } catch {
+        return { moved: [], waitingSince: null }
     }
+    if (promoted.moved.length > 0) {
+        await deliverInOrder(
+            store,
+            sender,
+            promoted.moved.map((ref) => ({ ref, body: () => bodies.getBody(ref.messageId) }))
+        )
+    }
+    return promoted
 }

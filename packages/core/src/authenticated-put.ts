@@ -221,8 +221,7 @@ export async function ingestAuthenticatedPut(
  *
  * Best effort and sequenced after the body write: a failed delivery costs the
  * recipient a reconnect-drain, never a message, since the entry stays queued
- * either way. The body MUST land even if a delivery doesn't, and each
- * delivery's failure is swallowed separately so one cannot prevent another.
+ * either way. The body MUST land even if a delivery doesn't.
  * A duplicate never reaches this: its body already landed.
  */
 async function deliverQueued(
@@ -231,19 +230,45 @@ async function deliverQueued(
     ref: MessageRef,
     message: Uint8Array,
     storeBody: () => Promise<void>,
-    moved: Array<{ ref: MessageRef; body: () => Promise<Uint8Array | null> }> = []
+    moved: QueuedDelivery[] = []
 ): Promise<void> {
     await storeBody()
-    for (const entry of moved) {
+    await deliverInOrder(store, key, [...moved, { ref, body: async () => message }])
+}
+
+/** One queued entry to deliver, with its body read when its turn comes. */
+export interface QueuedDelivery {
+    ref: MessageRef
+    body: () => Promise<Uint8Array | null>
+}
+
+/**
+ * Live delivery of `entries` in queue order, then one push for the newest.
+ * An entry whose body cannot be read is not delivered live, and a push for
+ * it carries the pointer-only form, so the device fetches it; every entry
+ * stays queued until acked, so a missed delivery costs a drain, never a
+ * message. Each step's failure is swallowed separately, so one cannot
+ * prevent another. Never on a response path.
+ */
+export async function deliverInOrder(
+    store: PMRStore,
+    key: PairMailboxKey,
+    entries: readonly QueuedDelivery[]
+): Promise<void> {
+    let newest: Uint8Array | null = null
+    for (const entry of entries) {
+        newest = null
         try {
-            const body = await entry.body()
-            if (body) await store.deliverLive?.(key, entry.ref, body)
+            newest = await entry.body()
+        } catch {}
+        if (newest === null) continue
+        try {
+            await store.deliverLive?.(key, entry.ref, newest)
         } catch {}
     }
+    const last = entries[entries.length - 1]
+    if (last === undefined) return
     try {
-        await store.deliverLive?.(key, ref, message)
-    } catch {}
-    try {
-        await store.deliverPush?.(key, ref, message)
+        await store.deliverPush?.(key, last.ref, newest)
     } catch {}
 }
