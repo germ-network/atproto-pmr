@@ -1974,15 +1974,15 @@ socket frames use:
 
 **A relay SHOULD include the message when it fits, and MUST fall back to
 a content-free wake when it does not**, or when it holds no body to send
-(an entry moved out of a request mailbox before its body write landed). Deciding this per push, at seal
-time — not per deployment or per message kind — is what lets a small
-text message arrive fully renderable straight from the push, with no
-round trip, while a message near or over the size ceiling degrades
-gracefully to a wake. This is a size decision, not a disclosure one:
-nothing here discloses more than the recipient's own device is already
-entitled to fetch over the events socket or REST catch-up — the push
-service only ever sees opaque ciphertext either way, whether that
-ciphertext is twenty bytes or two thousand.
+(an entry moved out of a request mailbox before its body write landed).
+Deciding this per push, at seal time — not per deployment or per message
+kind — is what lets a small text message arrive fully renderable
+straight from the push, with no round trip, while a message near or over
+the size ceiling degrades gracefully to a wake. This is a size decision,
+not a disclosure one: nothing here discloses more than the recipient's
+own device is already entitled to fetch over the events socket or REST
+catch-up — the push service only ever sees opaque ciphertext either way,
+whether that ciphertext is twenty bytes or two thousand.
 
 A device that receives the wake form (`{t, k, id}` without `m`) fetches that one message with [`GET /pmr/v1/messages/{k}/{id}`](#fetching-one-message-by-reference).
 
