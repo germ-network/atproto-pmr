@@ -1324,8 +1324,8 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
     /**
      * The alarm's release step: one bounded `releaseAdmittedRequests` call
      * from the recorded cursor, then the next cursor recorded, or the pass
-     * cleared once it reaches the last held sender. A failed step stays
-     * recorded for the next alarm.
+     * cleared once it reaches the last held sender. A step that throws (a
+     * failed listing read) stays recorded at its cursor for the next alarm.
      */
     private async continueRelease(nowSeconds: number): Promise<void> {
         const pass = await this.db.get<ReleasePass>(KEY_RELEASE)
