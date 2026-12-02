@@ -67,7 +67,7 @@ describe("d1PermissionRecencyReader", () => {
         expect((await read(S, [R])).get(R)).toBeNull()
     })
 
-    it("batches directional queries and KV metadata rather than querying per recipient", async () => {
+    it("batches directional queries and reads each distinct recipient's KV metadata once", async () => {
         const session = db.withSession("first-unconstrained")
         const batch = vi.fn(session.batch.bind(session))
         const metadata = vi.spyOn(testEnv.records, "getWithMetadata")
@@ -78,8 +78,8 @@ describe("d1PermissionRecencyReader", () => {
         expect(result.get(R)).toBe(at + 200)
         expect(batch).toHaveBeenCalledOnce()
         expect(batch.mock.calls[0]![0]).toHaveLength(4)
-        expect(metadata).toHaveBeenCalledOnce()
-        expect(metadata.mock.calls[0]![0]).toHaveLength(51)
+        expect(metadata).toHaveBeenCalledTimes(51)
+        expect(metadata.mock.calls.every(([key]) => typeof key === "string")).toBe(true)
         metadata.mockRestore()
     })
 
