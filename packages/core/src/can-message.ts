@@ -92,17 +92,6 @@ export interface SenderGraphReader {
     forSender(sender: string, recipients: readonly string[]): Promise<Map<string, RecipientGraphFacts>>
 }
 
-/**
- * Graph lookups for one recipient against many senders: the same facts as
- * {@link SenderGraphReader}, batched the other way round, for re-judging the
- * senders held for one recipient. A fact is `unknown` unless the recipient's
- * graph is served.
- */
-export interface RecipientGraphReader {
-    /** One entry per distinct sender: whether `recipient` blocks it and whether `recipient` follows it. */
-    forRecipient(recipient: string, senders: readonly string[]): Promise<Map<string, RecipientGraphFacts>>
-}
-
 export interface CanMessageFacts {
     declared: DeclaredPolicies
     /** Whether B blocks A. */
@@ -231,36 +220,6 @@ export async function computeCanMessageMany(
                 }),
                 ...(deps.permissionRecencyForRecipients ? { permissionRecencyAtMs } : {}),
             }
-        )
-    }
-    return verdicts
-}
-
-/**
- * {@link computeCanMessage} for many senders and one recipient, with one
- * policy read and one graph read for all of them. Empty when the relay holds
- * nothing for the recipient.
- */
-export async function computeCanMessageToRecipient(
-    recipient: string,
-    senders: readonly string[],
-    deps: { policies: PolicySource; graph: RecipientGraphReader }
-): Promise<Map<string, CanMessageVerdict>> {
-    const verdicts = new Map<string, CanMessageVerdict>()
-    const distinct = [...new Set(senders)]
-    if (distinct.length === 0) return verdicts
-    const declared = await deps.policies.policiesOf(recipient)
-    if (!declared) return verdicts
-    const facts = await deps.graph.forRecipient(recipient, distinct)
-    for (const sender of distinct) {
-        const graph = facts.get(sender)
-        verdicts.set(
-            sender,
-            evaluateCanMessage({
-                declared,
-                blocked: graph?.blocks ?? "unknown",
-                followed: graph?.follows ?? "unknown",
-            })
         )
     }
     return verdicts

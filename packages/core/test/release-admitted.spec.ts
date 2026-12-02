@@ -18,12 +18,10 @@ const ref = (id: string): MessageRef => ({ messageId: id, byteLength: 1 })
 function world(opts: {
     held: Record<string, string[]>
     verdicts: Record<string, Admission>
-    batched?: boolean
-    batchThrows?: boolean
     pageSize?: number
     missingBodies?: string[]
     noPromote?: boolean
-    heldAt?: Record<string, number>
+    admissionThrows?: boolean
 }) {
     const events: string[] = []
     const held = new Map(Object.entries(opts.held))
@@ -46,16 +44,11 @@ function world(opts: {
         },
     }
     if (!opts.noPromote) {
-        store.promoteRequest = async (key, _now, heldBefore) => {
+        store.promoteRequest = async (key) => {
             events.push(`promote ${key}`)
             const ids = held.get(key) ?? []
-            const at = (id: string) => opts.heldAt?.[id] ?? 0
-            const young = ids.findIndex((id) => at(id) > heldBefore)
-            const moved = young === -1 ? ids : ids.slice(0, young)
-            const rest = young === -1 ? [] : ids.slice(young)
-            if (rest.length > 0) held.set(key, rest)
-            else held.delete(key)
-            return { moved: moved.map(ref), waitingSince: young === -1 ? null : at(ids[young]!) }
+            held.delete(key)
+            return ids.map(ref)
         }
     }
     const verdict = (sender: string) => opts.verdicts[sender] ?? { verdict: "unknown", why: ["x"] }
@@ -63,16 +56,9 @@ function world(opts: {
         async admission(sender, recipient) {
             expect(recipient).toBe(RECIPIENT)
             events.push(`judge ${sender}`)
+            if (opts.admissionThrows) throw new Error("d1 down")
             return verdict(sender)
         },
-    }
-    if (opts.batched) {
-        admission.admissionsFrom = async (senders, recipient) => {
-            expect(recipient).toBe(RECIPIENT)
-            events.push(`judge [${senders.join(" ")}]`)
-            if (opts.batchThrows) throw new Error("d1 down")
-            return new Map(senders.map((s) => [s, verdict(s)]))
-        }
     }
     const missing = new Set(opts.missingBodies ?? [])
     const deps = {
@@ -88,32 +74,27 @@ function world(opts: {
 }
 
 describe("releaseAdmittedRequests", () => {
-    it("judges a page in one batched read, moves only admitted senders, and delivers each in order with one push", async () => {
+    it("judges each held sender, moves only admitted ones, and delivers each in order with one push", async () => {
         const w = world({
             held: { [A]: ["a1", "a2"], [B]: ["b1"], [C]: ["c1"] },
             verdicts: { [A]: YES, [B]: { verdict: "unknown", why: ["block-unknown"] }, [C]: { verdict: "blocked" } },
-            batched: true,
         })
-        expect(await releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).toEqual({ judged: 3, released: 1, nextCursor: null, retryAt: null })
+        expect(await releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).toEqual({ judged: 3, released: 1, nextCursor: null })
         expect(w.events).toEqual([
-            `judge [${A} ${B} ${C}]`,
+            `judge ${A}`,
             `promote ${A}`,
             `live ${A} a1`,
             `live ${A} a2`,
             `push ${A} a2`,
+            `judge ${B}`,
+            `judge ${C}`,
         ])
         expect([...w.held.keys()]).toEqual([B, C])
     })
 
-    it("reads each sender alone from a source without admissionsFrom", async () => {
-        const w = world({ held: { [A]: ["a1"], [B]: ["b1"] }, verdicts: { [B]: YES } })
-        expect(await releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).toEqual({ judged: 2, released: 1, nextCursor: null, retryAt: null })
-        expect(w.events.filter((e) => e.startsWith("judge"))).toEqual([`judge ${A}`, `judge ${B}`])
-    })
-
-    it("a batched read that throws holds the whole page", async () => {
-        const w = world({ held: { [A]: ["a1"] }, verdicts: { [A]: YES }, batched: true, batchThrows: true })
-        expect(await releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).toEqual({ judged: 1, released: 0, nextCursor: null, retryAt: null })
+    it("a verdict read that throws holds the sender", async () => {
+        const w = world({ held: { [A]: ["a1"] }, verdicts: { [A]: YES }, admissionThrows: true })
+        expect(await releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).toEqual({ judged: 1, released: 0, nextCursor: null })
         expect([...w.held.keys()]).toEqual([A])
     })
 
@@ -121,14 +102,13 @@ describe("releaseAdmittedRequests", () => {
         const w = world({
             held: { [A]: ["a1"], [B]: ["b1"], [C]: ["c1"] },
             verdicts: { [C]: YES },
-            batched: true,
             pageSize: 1,
         })
         const first = await releaseAdmittedRequests(RECIPIENT, w.deps, NOW, { maxSenders: 2 })
-        expect(first).toEqual({ judged: 2, released: 0, nextCursor: B, retryAt: null })
+        expect(first).toEqual({ judged: 2, released: 0, nextCursor: B })
         const second = await releaseAdmittedRequests(RECIPIENT, w.deps, NOW, { cursor: first.nextCursor })
-        expect(second).toEqual({ judged: 1, released: 1, nextCursor: null, retryAt: null })
-        expect(w.events.filter((e) => e.startsWith("judge"))).toEqual([`judge [${A}]`, `judge [${B}]`, `judge [${C}]`])
+        expect(second).toEqual({ judged: 1, released: 1, nextCursor: null })
+        expect(w.events.filter((e) => e.startsWith("judge"))).toEqual([`judge ${A}`, `judge ${B}`, `judge ${C}`])
     })
 
     it("pushes a pointer when the newest moved entry's body has not landed", async () => {
@@ -137,22 +117,9 @@ describe("releaseAdmittedRequests", () => {
         expect(w.events).toEqual([`judge ${A}`, `promote ${A}`, `live ${A} a1`, `push ${A} a2 pointer`])
     })
 
-    it("moves only entries held settleSeconds ago and reports when the rest can move", async () => {
-        const w = world({
-            held: { [A]: ["a1", "a2", "a3"], [B]: ["b1"] },
-            verdicts: { [A]: YES, [B]: YES },
-            heldAt: { a1: NOW - 100, a2: NOW - 30, a3: NOW - 90, b1: NOW - 10 },
-        })
-        const result = await releaseAdmittedRequests(RECIPIENT, w.deps, NOW, { settleSeconds: 60 })
-        expect(result).toEqual({ judged: 2, released: 1, nextCursor: null, retryAt: NOW - 30 + 60 })
-        expect(w.events).toEqual([`judge ${A}`, `judge ${B}`, `promote ${A}`, `live ${A} a1`, `push ${A} a1`, `promote ${B}`])
-        expect(w.held.get(A)).toEqual(["a2", "a3"])
-        expect(w.held.get(B)).toEqual(["b1"])
-    })
-
     it("does nothing on a store without promoteRequest", async () => {
         const w = world({ held: { [A]: ["a1"] }, verdicts: { [A]: YES }, noPromote: true })
-        expect(await releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).toEqual({ judged: 0, released: 0, nextCursor: null, retryAt: null })
+        expect(await releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).toEqual({ judged: 0, released: 0, nextCursor: null })
         expect(w.events).toEqual([])
     })
 })

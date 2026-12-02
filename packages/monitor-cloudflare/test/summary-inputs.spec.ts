@@ -119,6 +119,43 @@ describe("summary input tracking writer", () => {
         ])
     })
 
+    it("mirror reports to served only the DIDs it made graph owners, after the rows commit", async () => {
+        const row = (did: string, owner: boolean): GraphMirrorRow => ({ did, owner, holder: true, member: true, registered: true })
+        const served: { dids: string[]; seen: number }[] = []
+        const writer = summaryInputTracking(
+            d1FollowEdgeWriter(db, statementBudget(1000)),
+            async () => {},
+            async (dids) => void served.push({ dids: [...dids], seen: await count("graph_owners", "did = 'did:new'") })
+        )
+        await writer.mirror([
+            { now: row("did:new", true), mirrored: null },
+            { now: row("did:promoted", true), mirrored: row("did:promoted", false) },
+            { now: row("did:steady", true), mirrored: row("did:steady", true) },
+            { now: row("did:dropped", false), mirrored: row("did:dropped", true) },
+        ])
+        expect(served).toEqual([{ dids: ["did:new", "did:promoted"], seen: 1 }])
+        await writer.mirror([{ now: row("did:steady", true), mirrored: row("did:steady", true) }])
+        expect(served).toHaveLength(1)
+    })
+
+    it("a served report that throws does not fail the mirror", async () => {
+        const logged = vi.spyOn(console, "error").mockImplementation(() => {})
+        try {
+            const writer = summaryInputTracking(
+                d1FollowEdgeWriter(db, statementBudget(1000)),
+                async () => {},
+                async () => {
+                    throw new Error("relay down")
+                }
+            )
+            const now = { did: "did:new", owner: true, holder: true, member: true, registered: true }
+            await expect(writer.mirror([{ now, mirrored: null }])).resolves.toBeDefined()
+            expect(logged).toHaveBeenCalledWith("monitor: served owners report failed", "Error")
+        } finally {
+            logged.mockRestore()
+        }
+    })
+
     it("a write that changed nothing reports nothing", async () => {
         await putEdge("did:f", "r1", "did:kept", 2)
         const { writer, reports } = tracked(async () => 0)

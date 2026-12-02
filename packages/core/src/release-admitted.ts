@@ -1,20 +1,9 @@
-import { admissionsOrUnavailable, type AdmissionSource } from "./admission.js"
+import { admissionOrUnavailable, type AdmissionSource } from "./admission.js"
 import { deliverInOrder } from "./authenticated-put.js"
-import type { BodyStore, PairMailboxKey, PMRStore, PromoteResult } from "./storage.js"
+import type { BodyStore, MessageRef, PairMailboxKey, PMRStore } from "./storage.js"
 
-/** Held senders judged per page: one batched verdict read each. */
-export const RELEASE_PAGE_SIZE = 50
-
-/** Held senders one call judges at most; the rest wait for its `nextCursor`. */
-export const RELEASE_MAX_SENDERS = 200
-
-/**
- * How long an entry must have been held before a release moves it. A held
- * put's body is written after its entry, to a store that may take this long
- * to be readable everywhere; a device told of an entry whose body it cannot
- * fetch drops it.
- */
-export const RELEASE_SETTLE_SECONDS = 60
+/** Held senders one call judges at most, one verdict read each; the rest wait for its `nextCursor`. */
+export const RELEASE_MAX_SENDERS = 50
 
 export interface ReleaseAdmittedDeps {
     /** The recipient's own store. */
@@ -28,8 +17,6 @@ export interface ReleaseAdmittedOptions {
     cursor?: string | null
     /** Defaults to {@link RELEASE_MAX_SENDERS}. */
     maxSenders?: number
-    /** Defaults to {@link RELEASE_SETTLE_SECONDS}. */
-    settleSeconds?: number
 }
 
 export interface ReleaseAdmittedResult {
@@ -39,12 +26,6 @@ export interface ReleaseAdmittedResult {
     released: number
     /** Where to resume when `maxSenders` stopped the call; null once it reached the last held sender or a listing read failed. */
     nextCursor: string | null
-    /**
-     * When an admitted sender's entries left behind for being too recent can
-     * move, in seconds; null when none were. Call again then: nothing else
-     * will move them before the sender's next put.
-     */
-    retryAt: number | null
 }
 
 /**
@@ -55,14 +36,7 @@ export interface ReleaseAdmittedResult {
  *
  * A request entry otherwise moves only with the sender's next admitted put.
  * A verdict can turn `yes` with no further put: the recipient's graph becomes
- * served, resolving `block-unknown`, or the recipient follows the sender.
- * Call this on those changes. Senders are judged a page at a time with
- * `admissionsFrom` where the source has it, so one recipient's policy and
- * graph are read once per page rather than once per sender.
- *
- * An entry moves only once it has been held `settleSeconds`, so its body is
- * readable when the device is told of it; the call reports when the rest can
- * move (`retryAt`).
+ * served, resolving `block-unknown`. Call this on that change.
  *
  * Idempotent, and never throws: a failed read leaves entries held. Anything
  * but `yes` leaves a sender where it is, so a sender the recipient does not
@@ -77,8 +51,7 @@ export async function releaseAdmittedRequests(
 ): Promise<ReleaseAdmittedResult> {
     const { store } = deps
     const maxSenders = options.maxSenders ?? RELEASE_MAX_SENDERS
-    const settle = options.settleSeconds ?? RELEASE_SETTLE_SECONDS
-    const result: ReleaseAdmittedResult = { judged: 0, released: 0, nextCursor: null, retryAt: null }
+    const result: ReleaseAdmittedResult = { judged: 0, released: 0, nextCursor: null }
     if (store.promoteRequest === undefined) return result
     let cursor = options.cursor ?? null
     do {
@@ -88,48 +61,39 @@ export async function releaseAdmittedRequests(
         }
         let page
         try {
-            page = await store.requestMailboxes(cursor, Math.min(RELEASE_PAGE_SIZE, maxSenders - result.judged))
+            page = await store.requestMailboxes(cursor, maxSenders - result.judged)
         } catch {
             return result
         }
-        const senders = page.entries.map((entry) => entry.key)
-        result.judged += senders.length
-        if (senders.length > 0) {
-            const admissions = await admissionsOrUnavailable(deps.admission, senders, recipientDID)
-            for (const sender of senders) {
-                if (admissions.get(sender)?.verdict !== "yes") continue
-                const promoted = await promoteAndDeliver(store, sender, deps.bodies, nowSeconds, nowSeconds - settle)
-                if (promoted.moved.length > 0) result.released += 1
-                if (promoted.waitingSince !== null) {
-                    const at = promoted.waitingSince + settle
-                    result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at)
-                }
-            }
+        for (const { key } of page.entries) {
+            result.judged += 1
+            const admission = await admissionOrUnavailable(deps.admission, key, recipientDID)
+            if (admission.verdict !== "yes") continue
+            if (await promoteAndDeliver(store, key, deps.bodies, nowSeconds)) result.released += 1
         }
         cursor = page.nextCursor
     } while (cursor !== null)
     return result
 }
 
+/** Moves `sender`'s held entries and delivers them; whether any moved. */
 async function promoteAndDeliver(
     store: PMRStore,
     sender: PairMailboxKey,
     bodies: Pick<BodyStore, "getBody">,
-    nowSeconds: number,
-    heldBefore: number
-): Promise<PromoteResult> {
-    let promoted: PromoteResult
+    nowSeconds: number
+): Promise<boolean> {
+    let moved: MessageRef[]
     try {
-        promoted = await store.promoteRequest!(sender, nowSeconds, heldBefore)
+        moved = await store.promoteRequest!(sender, nowSeconds)
     } catch {
-        return { moved: [], waitingSince: null }
+        return false
     }
-    if (promoted.moved.length > 0) {
-        await deliverInOrder(
-            store,
-            sender,
-            promoted.moved.map((ref) => ({ ref, body: () => bodies.getBody(ref.messageId) }))
-        )
-    }
-    return promoted
+    if (moved.length === 0) return false
+    await deliverInOrder(
+        store,
+        sender,
+        moved.map((ref) => ({ ref, body: () => bodies.getBody(ref.messageId) }))
+    )
+    return true
 }

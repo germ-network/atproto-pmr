@@ -1191,15 +1191,12 @@ them, and the listing shows only the request entries.
 
 **A verdict that turns `yes` with no put moves entries too.** That happens
 when the recipient's graph becomes served, so `block-unknown` and
-`graph-incomplete` resolve; when the recipient follows the sender; or when
-the recipient's declaration changes to a policy that admits the sender. A
-relay SHOULD then re-judge the senders held for that recipient and move each
-admitted sender's entries the same way, live and with one push per sender,
-rather than leave them until the sender's next put or the device's next
-drain. It MUST NOT move an entry before its body can be fetched: a device
-that is told of an entry it cannot fetch drops it. The wake is the
-admission's, never the request entry's: a sender the recipient does not
-admit still never wakes the device.
+`graph-incomplete` resolve. A relay SHOULD then re-judge the senders held
+for that recipient and move each admitted sender's entries the same way,
+live and with one push per sender, rather than leave them until the
+sender's next put or the device's next drain. The wake is the admission's,
+never the request entry's: a sender the recipient does not admit still
+never wakes the device.
 
 **Request mailboxes take no attachments.** A put to a request mailbox
 carries the message alone.

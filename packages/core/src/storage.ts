@@ -248,14 +248,6 @@ export type RequestAppendResult =
      */
     | { outcome: "dropped" }
 
-/** What `promoteRequest` did. */
-export interface PromoteResult {
-    /** The entries moved into the pair mailbox, in queue order. */
-    moved: MessageRef[]
-    /** When the first entry left behind for being too recent was held, in seconds; null when none was. */
-    waitingSince: number | null
-}
-
 /** One sender's request mailbox, as the owner lists it: never bodies. */
 export interface RequestMailbox {
     key: PairMailboxKey
@@ -792,18 +784,16 @@ export interface PMRStore {
     /**
      * Moves `key`'s held request entries into its pair mailbox, opening it,
      * as a `yes` put does: oldest first, ids and fields kept, as many as fit
-     * under the pair capacity, stopping at the first entry held after
-     * `heldBefore` (its body may not be readable everywhere yet); the rest
-     * stay held. Nothing moves for a blocked sender, or for one whose proof
-     * has lapsed (which expires a request-only sender's entries, as a put
-     * would).
+     * under the pair capacity; the rest stay held. Returns the moved refs.
+     * Nothing moves for a blocked sender, or for one whose proof has lapsed
+     * (which expires a request-only sender's entries, as a put would).
      *
      * For a sender the recipient's policy now admits with no put in hand
      * (`releaseAdmittedRequests`); the caller has judged the verdict. Moves
      * no body. OPTIONAL: an adapter that omits it leaves held entries for the
      * sender's next admitted put.
      */
-    promoteRequest?(key: PairMailboxKey, nowSeconds: number, heldBefore: number): Promise<PromoteResult>
+    promoteRequest?(key: PairMailboxKey, nowSeconds: number): Promise<MessageRef[]>
 
     /**
      * Blocking is reversible — the pair-mailbox counterpart of

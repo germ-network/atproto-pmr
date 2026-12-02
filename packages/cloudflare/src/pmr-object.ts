@@ -32,7 +32,6 @@ import {
     type Nonce,
     type OpenMailboxesPage,
     type PMRStore,
-    type PromoteResult,
     type RegistrationFields,
     type RequestAppendResult,
     type RequestMailbox,
@@ -84,21 +83,16 @@ const REQUEST_SWEEP_BATCH_SIZE = 50
 const REQUEST_BODY_GRACE_SECONDS = 300
 const requestJudgementCutoff = () => Math.floor(Date.now() / 1000) - REQUEST_BODY_GRACE_SECONDS
 const KEY_PAIR_EVIDENCE_EXPIRY_CURSOR = "pairEvidenceExpiryCursor"
-/** How long a request release may run before a new call starts another. */
-const RELEASE_STALE_MS = 60_000
 /**
- * A request release's recorded continuation: run at `at` (seconds) from
- * `cursor` (null: a fresh pass, for entries that were too recent to move),
- * with `retryAt` carried for a later fresh pass while paging.
+ * A request release in progress: the alarm runs one bounded step from
+ * `cursor` (null: from the first held sender). `releaseAdmitted` bumps `seq`,
+ * so a step that ran across a new call leaves the restarted pass alone.
  */
-const KEY_RELEASE_DUE = "releaseDue"
-interface ReleaseDue {
-    at: number
+const KEY_RELEASE = "release"
+interface ReleasePass {
     cursor: string | null
-    retryAt: number | null
+    seq: number
 }
-const minDefined = (a: number | null | undefined, b: number | null | undefined): number | null =>
-    a == null ? (b ?? null) : b == null ? a : Math.min(a, b)
 const KEY_PAIR_EVIDENCE_EXPIRY_MIN = "pairEvidenceExpiryMin"
 const PAIR_EVIDENCE_EXPIRY_BATCH_SIZE = 100
 /** The own-DID declaration watch's `WatchState` (`watch.ts`). */
@@ -1260,32 +1254,24 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
     /**
      * Move `key`'s held request entries into its pair mailbox once the
      * recipient admits the sender with no put in hand, as `admit` moves them
-     * ahead of a yes put, but only those held at or before `heldBefore`: the
-     * first later one, and everything after it, stays held. A blocked sender
-     * has nothing held (`block` releases it). A held proof past its
+     * ahead of a yes put: oldest first, as many as fit, the rest held. A
+     * blocked sender has nothing held (`block` releases it). A held proof past its
      * retention expires first, as a put's would, and a request-only sender's
      * entries go with it. Storage only, so the reads and writes are one
      * atomic step.
      */
-    async promoteRequest(key: PairMailboxKey, nowSeconds: number, heldBefore: number): Promise<PromoteResult> {
-        const none: PromoteResult = { moved: [], waitingSince: null }
-        if ((await this.db.get(syntheticKey(key))) !== undefined) return none
+    async promoteRequest(key: PairMailboxKey, nowSeconds: number): Promise<MessageRef[]> {
+        if ((await this.db.get(syntheticKey(key))) !== undefined) return []
         const requests = (await this.db.get<HeldRef[]>(requestKey(key))) ?? []
-        if (requests.length === 0) return none
+        if (requests.length === 0) return []
         const queue = await this.db.get<MessageRef[]>(mailboxKey(key))
         const proof = await this.db.get<StoredPairEvidence>(pairEvidenceKey(key))
         if (proof !== undefined && proof.car.byteLength > 0 && proof.expiresAt <= nowSeconds) {
             await this.expireProof(key, queue !== undefined)
-            if (queue === undefined) return none
+            if (queue === undefined) return []
         }
         const room = this.capacity() - (queue?.length ?? 0)
-        const young = requests.findIndex((r) => (r.heldAt ?? 0) > heldBefore)
-        const settled = young === -1 ? requests.length : young
-        const count = Math.min(Math.max(0, room), settled)
-        const moved = count > 0 ? await this.moveHeld(key, requests, queue ?? [], count) : []
-        // Entries waiting only on their age are worth a retry; ones waiting on room are not.
-        const waitingSince = young !== -1 && count === young ? requests[young]!.heldAt ?? null : null
-        return { moved, waitingSince }
+        return room > 0 ? this.moveHeld(key, requests, queue ?? [], room) : []
     }
 
     /**
@@ -1319,98 +1305,51 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
         return null
     }
 
-    /** When the running release started (null when none), and whether another was asked for meanwhile. */
-    private releaseStartedAtMs: number | null = null
-    private releaseAgain = false
-
     /**
      * This owner's verdicts may now admit senders held in its request
-     * mailboxes: its graph became served, it followed someone, or its
-     * declaration changed. Starts a release pass over every held sender
-     * (`releaseAdmittedRequests`) and returns at once; the pass runs under
-     * `waitUntil`. Each invocation judges a bounded number of senders and
-     * leaves the rest, and any entry too recent to move yet, to this
-     * object's alarm (`KEY_RELEASE_DUE`). A call during a pass folds into one
-     * more pass; a pass older than `RELEASE_STALE_MS` no longer holds calls
-     * back.
+     * mailboxes: its graph became served. Records a fresh release pass over
+     * every held sender and arms the alarm now; the alarm runs the pass a
+     * bounded step at a time (`continueRelease`). A call during a pass
+     * restarts it from the first held sender.
      */
     async releaseAdmitted(): Promise<void> {
+        if (this.requestAdmission() === null) return
+        const seq = ((await this.db.get<ReleasePass>(KEY_RELEASE))?.seq ?? 0) + 1
+        await this.db.put(KEY_RELEASE, { cursor: null, seq } satisfies ReleasePass)
         const now = Date.now()
-        if (this.releaseStartedAtMs !== null && now - this.releaseStartedAtMs < RELEASE_STALE_MS) {
-            this.releaseAgain = true
-            return
-        }
-        this.releaseStartedAtMs = now
-        this.ctx.waitUntil(this.runRelease(now, null))
+        const current = await this.db.getAlarm()
+        if (current === null || current > now) await this.db.setAlarm(now)
     }
 
     /**
-     * One bounded release step from `cursor` (null: a fresh pass), then the
-     * continuation it needs, if any, recorded and armed: the next page at
-     * once, or a retry when the entries left for being recent can move. A
-     * fresh pass replaces any recorded continuation.
-     */
-    private async runRelease(startedAtMs: number, cursor: string | null): Promise<void> {
-        try {
-            do {
-                this.releaseAgain = false
-                const admission = this.requestAdmission()
-                const did = (await this.load())?.did
-                if (admission === null || typeof did !== "string") {
-                    await this.db.delete(KEY_RELEASE_DUE)
-                    return
-                }
-                const nowSeconds = Math.floor(Date.now() / 1000)
-                const result = await releaseAdmittedRequests(
-                    did,
-                    { store: this, bodies: kvBodyStore(this.env), admission },
-                    nowSeconds,
-                    { cursor }
-                )
-                // A continuation carries the retry its pass has found so far; a fresh pass starts its own.
-                const carried = cursor === null ? null : ((await this.db.get<ReleaseDue>(KEY_RELEASE_DUE))?.retryAt ?? null)
-                const retryAt = minDefined(carried, result.retryAt)
-                const due: ReleaseDue | null =
-                    result.nextCursor !== null
-                        ? { at: nowSeconds + 1, cursor: result.nextCursor, retryAt }
-                        : retryAt !== null
-                          ? { at: retryAt, cursor: null, retryAt: null }
-                          : null
-                if (due === null) await this.db.delete(KEY_RELEASE_DUE)
-                else {
-                    await this.db.put(KEY_RELEASE_DUE, due)
-                    const current = await this.db.getAlarm()
-                    if (current === null || due.at * 1000 < current) await this.db.setAlarm(due.at * 1000)
-                }
-                cursor = null
-            } while (this.releaseAgain)
-        } catch (error) {
-            console.warn("request release failed", errorKind(error))
-        } finally {
-            // A pass that took over from a stale one owns the flag.
-            if (this.releaseStartedAtMs === startedAtMs) this.releaseStartedAtMs = null
-        }
-    }
-
-    /**
-     * The alarm's release step: runs a recorded continuation once it is due,
-     * in this invocation. A running pass records its own continuation, so
-     * this one leaves it to that pass.
+     * The alarm's release step: one bounded `releaseAdmittedRequests` call
+     * from the recorded cursor, then the next cursor recorded, or the pass
+     * cleared once it reaches the last held sender. A failed step stays
+     * recorded for the next alarm.
      */
     private async continueRelease(nowSeconds: number): Promise<void> {
-        const due = await this.db.get<ReleaseDue>(KEY_RELEASE_DUE)
-        if (due === undefined || due.at > nowSeconds) return
-        if (this.releaseStartedAtMs !== null && Date.now() - this.releaseStartedAtMs < RELEASE_STALE_MS) return
-        const startedAtMs = Date.now()
-        this.releaseStartedAtMs = startedAtMs
-        await this.runRelease(startedAtMs, due.cursor)
+        const pass = await this.db.get<ReleasePass>(KEY_RELEASE)
+        if (pass === undefined) return
+        let next: string | null = null
+        try {
+            const admission = this.requestAdmission()
+            const did = (await this.load())?.did
+            if (admission !== null && typeof did === "string") {
+                const deps = { store: this, bodies: kvBodyStore(this.env), admission }
+                next = (await releaseAdmittedRequests(did, deps, nowSeconds, { cursor: pass.cursor })).nextCursor
+            }
+        } catch (error) {
+            console.warn("request release failed", errorKind(error))
+            return
+        }
+        if ((await this.db.get<ReleasePass>(KEY_RELEASE))?.seq !== pass.seq) return
+        if (next === null) await this.db.delete(KEY_RELEASE)
+        else await this.db.put(KEY_RELEASE, { cursor: next, seq: pass.seq } satisfies ReleasePass)
     }
 
-    /** When the recorded release continuation wants the alarm: its time, a short wait if one is due but a pass is running, or null. */
+    /** When a recorded release pass wants the alarm: shortly, or null with none recorded. */
     private async releaseAlarmMs(): Promise<number | null> {
-        const due = await this.db.get<ReleaseDue>(KEY_RELEASE_DUE)
-        if (due === undefined) return null
-        return Math.max(due.at * 1000, Date.now() + 1_000)
+        return (await this.db.get(KEY_RELEASE)) === undefined ? null : Date.now() + 1_000
     }
 
     /**
@@ -1733,7 +1672,6 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
         await this.ctx.blockConcurrencyWhile(async () => {
             const proofAlarmMs = await this.sweepExpiredProofs(nowSeconds)
             const sweepAlarmMs = await this.applyRequestSweep(requestPass, nowSeconds)
-            // Read here, not before: a pass running meanwhile may have recorded a sooner one.
             const releaseAlarmMs = await this.releaseAlarmMs()
             const next = Math.min(
                 proofAlarmMs ?? Number.POSITIVE_INFINITY,

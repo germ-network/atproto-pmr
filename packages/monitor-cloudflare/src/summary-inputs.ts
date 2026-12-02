@@ -66,14 +66,16 @@ const valuesList = (count: number, from: number): string =>
 
 /**
  * `writer`, reporting each committed write's summary inputs to `report`
- * after its batch resolves. A write that changed nothing reports nothing,
- * and a `report` that throws is logged, never surfaced to the caller: the
- * write already committed, and the step that made it still has bookkeeping
- * to finish.
+ * after its batch resolves, and to `served` the DIDs a mirror made graph
+ * owners (their block and follow facts stop being unknown). A write that
+ * changed nothing reports nothing, and a callback that throws is logged,
+ * never surfaced to the caller: the write already committed, and the step
+ * that made it still has bookkeeping to finish.
  */
 export function summaryInputTracking(
     writer: FollowEdgeWriter,
-    report: (change: SummaryInputsChange) => Promise<void>
+    report: (change: SummaryInputsChange) => Promise<void>,
+    served?: (dids: readonly string[]) => Promise<void>
 ): FollowEdgeWriter {
     const announce = async (dids: Iterable<string>, owners: Iterable<string>): Promise<void> => {
         const change = { dids: [...new Set(dids)], owners: [...new Set(owners)] }
@@ -118,6 +120,14 @@ export function summaryInputTracking(
                 transitions.map((t) => t.now.did),
                 result.subjects
             )
+            const owners = transitions.filter((t) => t.now.owner && t.mirrored?.owner !== true).map((t) => t.now.did)
+            if (served !== undefined && owners.length > 0) {
+                try {
+                    await served(owners)
+                } catch (error) {
+                    console.error("monitor: served owners report failed", errorKind(error))
+                }
+            }
             return result
         },
         listMirrored: (cursor, limit) => writer.listMirrored(cursor, limit),
