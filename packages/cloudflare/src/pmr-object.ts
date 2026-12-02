@@ -12,8 +12,10 @@ import {
     isPairMailboxKey,
     parseGrantLifecycle,
     reconcileWatchState,
+    releaseAdmittedRequests,
     type AppendResult,
     type Admission,
+    type AdmissionSource,
     type BlockSource,
     type ReceiveResult,
     type PairMailboxKey,
@@ -81,6 +83,16 @@ const REQUEST_SWEEP_BATCH_SIZE = 50
 const REQUEST_BODY_GRACE_SECONDS = 300
 const requestJudgementCutoff = () => Math.floor(Date.now() / 1000) - REQUEST_BODY_GRACE_SECONDS
 const KEY_PAIR_EVIDENCE_EXPIRY_CURSOR = "pairEvidenceExpiryCursor"
+/**
+ * A request release in progress: the alarm runs one bounded step from
+ * `cursor` (null: from the first held sender). `releaseAdmitted` bumps `seq`,
+ * so a step that ran across a new call leaves the restarted pass alone.
+ */
+const KEY_RELEASE = "release"
+interface ReleasePass {
+    cursor: string | null
+    seq: number
+}
 const KEY_PAIR_EVIDENCE_EXPIRY_MIN = "pairEvidenceExpiryMin"
 const PAIR_EVIDENCE_EXPIRY_BATCH_SIZE = 100
 /** The own-DID declaration watch's `WatchState` (`watch.ts`). */
@@ -432,7 +444,7 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
     async deliverPush(
         key: MailboxKey,
         ref: MessageRef,
-        message: Uint8Array
+        message: Uint8Array | null
     ): Promise<void> {
         const reg = await this.load()
         if (reg?.pushSubscription === undefined) return
@@ -1234,11 +1246,110 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
                 retryAfter: await this.retryInstant(key, nowSeconds),
             }
         }
-        const moved = requests.slice(0, capacity - queue.length - 1).map(unheld)
-        await this.db.put(mailboxKey(key), [...queue, ...moved, ref])
-        if (moved.length > 0) await this.writeRequest(key, requests, requests.slice(moved.length))
+        const moved = await this.moveHeld(key, requests, queue, capacity - queue.length - 1, [ref])
         await this.recordNonce(key, nonce, seen)
         return { outcome: "queued", persistBody: true, ...(moved.length > 0 ? { moved } : {}) }
+    }
+
+    /**
+     * Move `key`'s held request entries into its pair mailbox once the
+     * recipient admits the sender with no put in hand, as `admit` moves them
+     * ahead of a yes put: oldest first, as many as fit, the rest held. A
+     * blocked sender has nothing held (`block` releases it). A held proof past its
+     * retention expires first, as a put's would, and a request-only sender's
+     * entries go with it. Storage only, so the reads and writes are one
+     * atomic step.
+     */
+    async promoteRequest(key: PairMailboxKey, nowSeconds: number): Promise<MessageRef[]> {
+        if ((await this.db.get(syntheticKey(key))) !== undefined) return []
+        const requests = (await this.db.get<HeldRef[]>(requestKey(key))) ?? []
+        if (requests.length === 0) return []
+        const queue = await this.db.get<MessageRef[]>(mailboxKey(key))
+        const proof = await this.db.get<StoredPairEvidence>(pairEvidenceKey(key))
+        if (proof !== undefined && proof.car.byteLength > 0 && proof.expiresAt <= nowSeconds) {
+            await this.expireProof(key, queue !== undefined)
+            if (queue === undefined) return []
+        }
+        const room = this.capacity() - (queue?.length ?? 0)
+        return room > 0 ? this.moveHeld(key, requests, queue ?? [], room) : []
+    }
+
+    /**
+     * The one move from a request mailbox to its pair mailbox: the oldest
+     * `room` held entries, ids and fields kept (they already carry their pair
+     * generation and hint), appended to `queue` ahead of `after`, with the
+     * rest left held and the moved bytes refunded to the shared quota.
+     */
+    private async moveHeld(
+        key: MailboxKey,
+        requests: HeldRef[],
+        queue: MessageRef[],
+        room: number,
+        after: MessageRef[] = []
+    ): Promise<MessageRef[]> {
+        const moved = requests.slice(0, Math.max(0, room)).map(unheld)
+        await this.db.put(mailboxKey(key), [...queue, ...moved, ...after])
+        if (moved.length > 0) await this.writeRequest(key, requests, requests.slice(moved.length))
+        return moved
+    }
+
+    // MARK: - Request release
+
+    /**
+     * The admission source a request release judges with. Null, the
+     * default, turns release off. A deployment that can read the graph
+     * returns its source, reading the primary: a release follows a graph
+     * write a replica may not have yet.
+     */
+    protected requestAdmission(): AdmissionSource | null {
+        return null
+    }
+
+    /**
+     * This owner's verdicts may now admit senders held in its request
+     * mailboxes: its graph became served. Records a fresh release pass over
+     * every held sender and arms the alarm now; the alarm runs the pass a
+     * bounded step at a time (`continueRelease`). A call during a pass
+     * restarts it from the first held sender.
+     */
+    async releaseAdmitted(): Promise<void> {
+        if (this.requestAdmission() === null) return
+        const seq = ((await this.db.get<ReleasePass>(KEY_RELEASE))?.seq ?? 0) + 1
+        await this.db.put(KEY_RELEASE, { cursor: null, seq } satisfies ReleasePass)
+        const now = Date.now()
+        const current = await this.db.getAlarm()
+        if (current === null || current > now) await this.db.setAlarm(now)
+    }
+
+    /**
+     * The alarm's release step: one bounded `releaseAdmittedRequests` call
+     * from the recorded cursor, then the next cursor recorded, or the pass
+     * cleared once it reaches the last held sender. A failed step stays
+     * recorded for the next alarm.
+     */
+    private async continueRelease(nowSeconds: number): Promise<void> {
+        const pass = await this.db.get<ReleasePass>(KEY_RELEASE)
+        if (pass === undefined) return
+        let next: string | null = null
+        try {
+            const admission = this.requestAdmission()
+            const did = (await this.load())?.did
+            if (admission !== null && typeof did === "string") {
+                const deps = { store: this, bodies: kvBodyStore(this.env), admission }
+                next = (await releaseAdmittedRequests(did, deps, nowSeconds, { cursor: pass.cursor })).nextCursor
+            }
+        } catch (error) {
+            console.warn("request release failed", errorKind(error))
+            return
+        }
+        if ((await this.db.get<ReleasePass>(KEY_RELEASE))?.seq !== pass.seq) return
+        if (next === null) await this.db.delete(KEY_RELEASE)
+        else await this.db.put(KEY_RELEASE, { cursor: next, seq: pass.seq } satisfies ReleasePass)
+    }
+
+    /** When a recorded release pass wants the alarm: shortly, or null with none recorded. */
+    private async releaseAlarmMs(): Promise<number | null> {
+        return (await this.db.get(KEY_RELEASE)) === undefined ? null : Date.now() + 1_000
     }
 
     /**
@@ -1555,11 +1666,18 @@ export class PMRObject extends DurableObject<PMREnv> implements PMRStore {
     async alarm(): Promise<void> {
         const nowSeconds = Math.floor(Date.now() / 1000)
         // The body store is consulted before the object is held.
+        // A release reads the graph and the body store, so it too runs before the object is held.
+        await this.continueRelease(nowSeconds)
         const requestPass = await this.judgeRequestSweep(nowSeconds)
         await this.ctx.blockConcurrencyWhile(async () => {
             const proofAlarmMs = await this.sweepExpiredProofs(nowSeconds)
             const sweepAlarmMs = await this.applyRequestSweep(requestPass, nowSeconds)
-            const next = Math.min(proofAlarmMs ?? Number.POSITIVE_INFINITY, sweepAlarmMs ?? Number.POSITIVE_INFINITY)
+            const releaseAlarmMs = await this.releaseAlarmMs()
+            const next = Math.min(
+                proofAlarmMs ?? Number.POSITIVE_INFINITY,
+                sweepAlarmMs ?? Number.POSITIVE_INFINITY,
+                releaseAlarmMs ?? Number.POSITIVE_INFINITY
+            )
             if (Number.isFinite(next)) await this.db.setAlarm(next)
         })
     }

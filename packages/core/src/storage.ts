@@ -676,8 +676,12 @@ export interface PMRStore {
      * reason `deliverLive` is a separate operation from `append`: a put's
      * latency must not depend on whether sealing and POSTing a push
      * succeeds, or on the recipient's push service being reachable at all.
+     *
+     * `message` is null when the caller holds no body (an entry moved out of
+     * a request mailbox before its body write landed): the push then carries
+     * the pointer-only form, and the device fetches the entry.
      */
-    deliverPush?(key: MailboxKey, ref: MessageRef, message: Uint8Array): Promise<void>
+    deliverPush?(key: MailboxKey, ref: MessageRef, message: Uint8Array | null): Promise<void>
 
     /**
      * Records owner activity on THIS registration: sets `lastActive` to
@@ -776,6 +780,20 @@ export interface PMRStore {
      * may come back empty with a non-null `nextCursor`.
      */
     requestMailboxes(cursor: string | null, limit: number): Promise<RequestMailboxesPage>
+
+    /**
+     * Moves `key`'s held request entries into its pair mailbox, opening it,
+     * as a `yes` put does: oldest first, ids and fields kept, as many as fit
+     * under the pair capacity; the rest stay held. Returns the moved refs.
+     * Nothing moves for a blocked sender, or for one whose proof has lapsed
+     * (which expires a request-only sender's entries, as a put would).
+     *
+     * For a sender the recipient's policy now admits with no put in hand
+     * (`releaseAdmittedRequests`); the caller has judged the verdict. Moves
+     * no body. OPTIONAL: an adapter that omits it leaves held entries for the
+     * sender's next admitted put.
+     */
+    promoteRequest?(key: PairMailboxKey, nowSeconds: number): Promise<MessageRef[]>
 
     /**
      * Blocking is reversible — the pair-mailbox counterpart of

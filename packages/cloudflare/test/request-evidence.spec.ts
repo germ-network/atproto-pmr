@@ -301,4 +301,133 @@ describe("request-sender pair evidence", () => {
             expect(await reqBytes(pmr)).toBe(100)
         })
     })
+
+    describe("promoteRequest", () => {
+        it("moves held entries into a new pair mailbox in order, keeping generation and hint, and refunds the quota", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                const first = await heldBy(pmr, did("a"), "m1", NO)
+                await heldBy(pmr, did("a"), "m2", NO)
+                expect(await reqBytes(pmr)).toBe(1200)
+
+                const moved = await pmr.promoteRequest(did("a"), T0)
+                expect(moved.map((r) => r.messageId)).toEqual(["m1", "m2"])
+                expect(moved.every((r) => r.pairGeneration === first.generation)).toBe(true)
+                expect(moved[0]!.hint).toEqual({ senderDID: did("a"), declarationCID: "bafy-selected" })
+                expect(moved.some((r) => "heldAt" in r)).toBe(false)
+
+                expect((await pmr.list(did("a"), 10)).map((r) => r.messageId)).toEqual(["m1", "m2"])
+                expect((await pmr.requestMailboxes(null, 10)).entries).toEqual([])
+                expect(await reqBytes(pmr)).toBe(0)
+                // The proof stays as the new pair mailbox's, charged to no quota.
+                const proof = (await row(pmr, did("a")))!
+                expect(proof.car.byteLength).toBe(1000)
+                expect(proof.requestAccountedBytes).toBe(0)
+                // A later yes put appends behind them in the same generation.
+                const next = await heldBy(pmr, did("a"), "m3", YES)
+                expect(next.generation).toBe(first.generation)
+                expect((await pmr.list(did("a"), 10)).map((r) => r.messageId)).toEqual(["m1", "m2", "m3"])
+            })
+        })
+
+        it("moves only what fits under the pair capacity and keeps the rest held", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                for (let i = 0; i < CAPACITY - 1; i++) await heldBy(pmr, did("a"), `y${i}`, YES)
+                await heldBy(pmr, did("a"), "h1", NO)
+                await heldBy(pmr, did("a"), "h2", NO)
+                const moved = await pmr.promoteRequest(did("a"), T0)
+                expect(moved.map((r) => r.messageId)).toEqual(["h1"])
+                expect((await pmr.requestMailboxes(null, 10)).entries).toEqual([{ key: did("a"), messageIds: ["h2"] }])
+                expect(await pmr.promoteRequest(did("a"), T0)).toEqual([])
+            })
+        })
+
+        it("is empty with nothing held, and leaves another sender's entries alone", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                await heldBy(pmr, did("b"), "b1", NO)
+                expect(await pmr.promoteRequest(did("a"), T0)).toEqual([])
+                expect((await pmr.requestMailboxes(null, 10)).entries).toEqual([{ key: did("b"), messageIds: ["b1"] }])
+                expect(await pmr.list(did("a"), 10)).toEqual([])
+            })
+        })
+
+        it("expires a lapsed proof and its request-only entries instead of moving them", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                await heldBy(pmr, did("a"), "m1", NO)
+                const stored = (await row(pmr, did("a")))!
+                await storageOf(pmr).put(`pairEvidence:${did("a")}`, { ...stored, expiresAt: T0 - 1 })
+                expect(await pmr.promoteRequest(did("a"), T0)).toEqual([])
+                expect(await pmr.list(did("a"), 10)).toEqual([])
+                expect((await pmr.requestMailboxes(null, 10)).entries).toEqual([])
+                expect(await reqBytes(pmr)).toBe(0)
+            })
+        })
+
+        it("moves nothing for a blocked sender", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                await heldBy(pmr, did("a"), "m1", NO)
+                await pmr.block(did("a"), T0)
+                expect(await pmr.promoteRequest(did("a"), T0)).toEqual([])
+                expect(await pmr.list(did("a"), 10)).toEqual([])
+            })
+        })
+    })
+
+    describe("releaseAdmitted", () => {
+        const withAdmission = (pmr: PMRObject, verdicts: Record<string, Admission>, onJudge = () => {}) => {
+            ;(pmr as unknown as { requestAdmission: () => unknown }).requestAdmission = () => ({
+                admission: async (sender: string) => {
+                    onJudge()
+                    return verdicts[sender] ?? NO
+                },
+            })
+        }
+        const pass = (pmr: PMRObject) => storageOf(pmr).get<{ cursor: string | null; seq: number }>("release")
+
+        it("records a pass and arms the alarm, which re-judges every held sender and moves the admitted ones", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                await pmr.update({ did: "did:plc:owner", lastActive: 0 } as never)
+                await heldBy(pmr, did("a"), "a1", NO)
+                await heldBy(pmr, did("b"), "b1", NO)
+                withAdmission(pmr, { [did("a")]: YES })
+                await pmr.releaseAdmitted()
+                expect(await pass(pmr)).toEqual({ cursor: null, seq: 1 })
+                expect(await storageOf(pmr).getAlarm()).toBeLessThanOrEqual(Date.now())
+                // Nothing moves until the alarm runs.
+                expect(await pmr.list(did("a"), 10)).toEqual([])
+
+                await pmr.alarm()
+                expect((await pmr.list(did("a"), 10)).map((r) => r.messageId)).toEqual(["a1"])
+                expect((await pmr.requestMailboxes(null, 10)).entries).toEqual([{ key: did("b"), messageIds: ["b1"] }])
+                expect(await pass(pmr)).toBeUndefined()
+            })
+        })
+
+        it("a call during a step restarts the pass instead of being overwritten", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                await pmr.update({ did: "did:plc:owner", lastActive: 0 } as never)
+                await heldBy(pmr, did("a"), "a1", NO)
+                let calls = 0
+                withAdmission(pmr, {}, () => {
+                    if (calls++ === 0) void pmr.releaseAdmitted()
+                })
+                await pmr.releaseAdmitted()
+                await pmr.alarm()
+                expect(await pass(pmr)).toEqual({ cursor: null, seq: 2 })
+                await pmr.alarm()
+                expect(await pass(pmr)).toBeUndefined()
+                expect(calls).toBe(2)
+            })
+        })
+
+        it("does nothing without an admission source, the default", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                await pmr.update({ did: "did:plc:owner", lastActive: 0 } as never)
+                await heldBy(pmr, did("a"), "a1", NO)
+                await pmr.releaseAdmitted()
+                expect(await pass(pmr)).toBeUndefined()
+                await pmr.alarm()
+                expect(await pmr.list(did("a"), 10)).toEqual([])
+            })
+        })
+    })
 })

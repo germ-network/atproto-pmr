@@ -154,6 +154,7 @@ distinct name.
 | `getMessage(mailboxKey, messageId) -> messageRef?` | fetch one by reference; read-only, never acks; reaches request entries under the sender's key, with the same answer on every miss |
 | `openMailboxes(limit, cursor)` | reconnect drain, retention sweeps; **pair and grant mailboxes only — never request entries** |
 | `requestMailboxes(cursor, limit) -> [senderKey, [messageId]]` | the owner's request listing; **DIDs and entry ids only, never bodies** |
+| `promoteRequest(senderKey) -> [messageRef]` | moves a sender the caller has judged admitted out of its request mailbox into its pair mailbox, as a `yes` `receive` moves it, with no new message: oldest first, as far as capacity allows, ids and fields kept; nothing for a blocked sender; a lapsed proof expires first, taking a request-only sender's entries with it; the reads and writes are one atomic step |
 
 `appendPair(senderDID, messageRef, nonce, verifiedEvidence)` is the pair-put
 operation for generation-aware stores. Its key binding, generation selection,

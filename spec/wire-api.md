@@ -1189,6 +1189,15 @@ fields. One sender can hold a pair mailbox and a request mailbox at once,
 since admission is per put; a message id names one entry in exactly one of
 them, and the listing shows only the request entries.
 
+**A verdict that turns `yes` with no put moves entries too.** That happens
+when the recipient's graph becomes served, so `block-unknown` and
+`graph-incomplete` resolve. A relay SHOULD then re-judge the senders held
+for that recipient and move each admitted sender's entries the same way,
+live and with one push per sender, rather than leave them until the
+sender's next put or the device's next drain. The wake is the admission's,
+never the request entry's: a sender the recipient does not admit still
+never wakes the device.
+
 **Request mailboxes take no attachments.** A put to a request mailbox
 carries the message alone.
 
@@ -1964,15 +1973,16 @@ socket frames use:
 ```
 
 **A relay SHOULD include the message when it fits, and MUST fall back to
-a content-free wake when it does not.** Deciding this per push, at seal
-time — not per deployment or per message kind — is what lets a small
-text message arrive fully renderable straight from the push, with no
-round trip, while a message near or over the size ceiling degrades
-gracefully to a wake. This is a size decision, not a disclosure one:
-nothing here discloses more than the recipient's own device is already
-entitled to fetch over the events socket or REST catch-up — the push
-service only ever sees opaque ciphertext either way, whether that
-ciphertext is twenty bytes or two thousand.
+a content-free wake when it does not**, or when it holds no body to send
+(an entry moved out of a request mailbox before its body write landed).
+Deciding this per push, at seal time — not per deployment or per message
+kind — is what lets a small text message arrive fully renderable
+straight from the push, with no round trip, while a message near or over
+the size ceiling degrades gracefully to a wake. This is a size decision,
+not a disclosure one: nothing here discloses more than the recipient's
+own device is already entitled to fetch over the events socket or REST
+catch-up — the push service only ever sees opaque ciphertext either way,
+whether that ciphertext is twenty bytes or two thousand.
 
 A device that receives the wake form (`{t, k, id}` without `m`) fetches that one message with [`GET /pmr/v1/messages/{k}/{id}`](#fetching-one-message-by-reference).
 
