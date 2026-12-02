@@ -1,6 +1,6 @@
 /**
- * The read paths' key and index reads cost a few bulk store reads per
- * hundred DIDs or records, and never reach the network or read a CAR.
+ * The read paths' key and check reads cost a few bulk store reads per
+ * hundred DIDs or records, and never reach the network.
  */
 import { env } from "cloudflare:test"
 import { describe, expect, it } from "vitest"
@@ -165,13 +165,14 @@ describe("kvSummaryIndexReader", () => {
         expect(await kvSummaryIndexReader(testEnv).entries(refs)).toEqual([null, null])
     })
 
-    it("reads keys in bulks of at most 100", async () => {
+    it("reads chk: keys in bulks of at most 100 and rec: metadata one key at a time", async () => {
         const refs = Array.from({ length: 230 }, () => ({
             did: uniq(),
             collection: DECLARATION_COLLECTION_NSID,
             rkey: "self",
         }))
         const bulk: number[] = []
+        let single = 0
         const real = testEnv.records
         const records = new Proxy(real, {
             get(target, prop) {
@@ -179,6 +180,7 @@ describe("kvSummaryIndexReader", () => {
                 if (prop === "get" || prop === "getWithMetadata") {
                     return (keys: string | string[], ...rest: unknown[]) => {
                         if (Array.isArray(keys)) bulk.push(keys.length)
+                        else single += 1
                         return (value as Function).call(target, keys, ...rest)
                     }
                 }
@@ -186,6 +188,7 @@ describe("kvSummaryIndexReader", () => {
             },
         })
         await kvSummaryIndexReader({ ...testEnv, records } as MonitorEnv).entries(refs)
-        expect(bulk.sort()).toEqual([100, 100, 100, 100, 30, 30])
+        expect(bulk.sort()).toEqual([100, 100, 30])
+        expect(single).toBe(230)
     })
 })

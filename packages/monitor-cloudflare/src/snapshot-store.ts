@@ -316,33 +316,40 @@ export function kvRecordSnapshots<TIngest extends MonitorIngest = MonitorIngest>
 }
 
 /**
- * The index metadata of the bulk-read `keys` that hold a v2 entry. Entries
- * that are not v2 are logged once per call with a count, not per key.
+ * The index metadata of the `keys` that hold a v2 entry. Entries that are not
+ * v2 are logged once per call with a count, not per key.
+ *
+ * One read per key, not a bulk read: a `rec:` value is a binary CAR, and
+ * production KV fails a bulk text or json read of any non-UTF-8 value with
+ * `KV GET_BULK failed: 400` (Miniflare does not). Each value is discarded.
  */
-async function readBulkMeta(
+async function readMetaEach(
     env: { records: KVNamespace },
     keys: readonly string[]
 ): Promise<Map<string, SnapshotIndexMeta>> {
     const out = new Map<string, SnapshotIndexMeta>()
     let notV2 = 0
-    for (let i = 0; i < keys.length; i += KV_BULK_READ_MAX) {
-        const rows = await env.records.getWithMetadata<unknown>(keys.slice(i, i + KV_BULK_READ_MAX), "text")
-        for (const [key, row] of rows) {
-            if (row === null || row.value === null) continue
-            const meta = readIndexMeta(row.metadata)
+    let next = 0
+    async function worker(): Promise<void> {
+        while (next < keys.length) {
+            const key = keys[next++]!
+            const { value, metadata } = await env.records.getWithMetadata<unknown>(key, "arrayBuffer")
+            if (value === null) continue
+            const meta = readIndexMeta(metadata)
             if (meta === null) notV2 += 1
             else out.set(key, meta)
         }
     }
+    await Promise.all(Array.from({ length: Math.min(KV_META_READ_CONCURRENCY, keys.length) }, worker))
     if (notV2 > 0) console.warn("monitor: snapshot entries not v2", { count: notV2 })
     return out
 }
 
 /**
- * The summary's index reads: each ref's `rec:` metadata and `chk:` entry in
- * bulk reads of up to a hundred keys, never a CAR (a bulk read cannot return
- * bytes, and the value is discarded). An entry stored without verified
- * metadata reads as null, as does one with no `cid`.
+ * The summary's index reads: each ref's `rec:` metadata, one read per key
+ * (see `readMetaEach`), and its `chk:` entry in bulk reads of up to a hundred
+ * keys. An entry stored without verified metadata reads as null, as does one
+ * with no `cid`.
  */
 export function kvSummaryIndexReader<TIngest extends MonitorIngest = MonitorIngest>(
     env: MonitorEnv<TIngest>
@@ -350,7 +357,7 @@ export function kvSummaryIndexReader<TIngest extends MonitorIngest = MonitorInge
     return {
         async entries(refs) {
             const keys = refs.map((r) => snapshotKeys(r.did, r.collection, r.rkey))
-            const records = await readBulkMeta(
+            const records = await readMetaEach(
                 env,
                 keys.map((k) => k.record)
             )
@@ -392,7 +399,7 @@ export async function kvMessagingKeyFirstSeenMany(
 ): Promise<Map<string, number | null>> {
     const distinct = [...new Set(dids)]
     const keys = distinct.map((did) => snapshotKeys(did, DECLARATION_COLLECTION_NSID, "self").record)
-    const metas = await readBulkMeta(env, keys)
+    const metas = await readMetaEach(env, keys)
     const out = new Map<string, number | null>()
     distinct.forEach((did, i) => out.set(did, metas.get(keys[i]!)?.messagingKeyFirstSeenAtMs ?? null))
     return out
@@ -452,3 +459,6 @@ export async function kvDeclaredKeyPage<TIngest extends MonitorIngest = MonitorI
 
 /** Keys one KV bulk read accepts. */
 const KV_BULK_READ_MAX = 100
+
+/** Per-key metadata reads kept in flight at once, bounding the CAR bytes held. */
+const KV_META_READ_CONCURRENCY = 16
