@@ -1,5 +1,21 @@
 # @germ-network/atproto-pmr-core
 
+## 0.11.0
+
+### Minor Changes
+
+- [#118](https://github.com/germ-network/atproto-pmr/pull/118) [`3a5959f`](https://github.com/germ-network/atproto-pmr/commit/3a5959fedc76c6d7753323a555fcac6cd739572b) Thanks [@anna-germ](https://github.com/anna-germ)! - Release held request entries once the recipient admits their sender with no further put (GER-3719).
+
+  - `PMRObject.releaseAdmitted()` records a release pass and arms the object's alarm. The alarm re-judges the senders held for the owner a bounded step at a time (`RELEASE_MAX_SENDERS` per invocation) and moves each admitted sender's entries into its pair mailbox, delivering them live with one push per sender. A deployment turns it on by overriding `requestAdmission()`.
+  - The monitor reports DIDs whose graph became served through the new `MonitorIngest.onRequestReleaseOwners(owners)` hook, fed by an optional `served` callback on `summaryInputTracking`.
+  - `releaseAdmittedRequests` (core) does one release step. `d1AdmissionSource` takes an optional D1 `session`, so a release can read the primary.
+  - `PMRStore.promoteRequest` (optional) moves held entries as a `yes` put does; `admit` and it share one move.
+  - `deliverPush` accepts a null message and then sends the pointer-only wake; `deliverInOrder` is the shared live-then-push delivery.
+
+### Patch Changes
+
+- [#121](https://github.com/germ-network/atproto-pmr/pull/121) [`e121f6d`](https://github.com/germ-network/atproto-pmr/commit/e121f6dce2bc639c9c31b45e0b334cef584710b0) Thanks [@anna-germ](https://github.com/anna-germ)! - A request release pass survives a failed listing read (GER-3719). `releaseAdmittedRequests` used to catch a failed `requestMailboxes` read and return `nextCursor: null`, which `PMRObject` took as the end of the pass, so every held sender after that page stayed held until its next put or the device's next drain. The read error now propagates, the pass is kept, and the next alarm retries from the same cursor. Entries moved on earlier pages stay moved.
+
 ## 0.10.0
 
 ### Minor Changes
