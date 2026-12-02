@@ -22,12 +22,14 @@ function world(opts: {
     missingBodies?: string[]
     noPromote?: boolean
     admissionThrows?: boolean
+    listingFailsAt?: string | null
 }) {
     const events: string[] = []
     const held = new Map(Object.entries(opts.held))
     const keys = [...held.keys()].sort()
     const store: Partial<PMRStore> = {
         async requestMailboxes(cursor, limit): Promise<RequestMailboxesPage> {
+            if (opts.listingFailsAt !== undefined && cursor === opts.listingFailsAt) throw new Error("storage down")
             const size = Math.min(opts.pageSize ?? limit, limit)
             const start = cursor === null ? 0 : keys.indexOf(cursor) + 1
             const page = keys.slice(start, start + size)
@@ -109,6 +111,14 @@ describe("releaseAdmittedRequests", () => {
         const second = await releaseAdmittedRequests(RECIPIENT, w.deps, NOW, { cursor: first.nextCursor })
         expect(second).toEqual({ judged: 1, released: 1, nextCursor: null })
         expect(w.events.filter((e) => e.startsWith("judge"))).toEqual([`judge ${A}`, `judge ${B}`, `judge ${C}`])
+    })
+
+    it("a failed listing read throws, keeping what earlier pages moved, so the caller retries from its cursor", async () => {
+        const w = world({ held: { [A]: ["a1"], [B]: ["b1"] }, verdicts: { [A]: YES, [B]: YES }, pageSize: 1, listingFailsAt: A })
+        await expect(releaseAdmittedRequests(RECIPIENT, w.deps, NOW)).rejects.toThrow("storage down")
+        expect([...w.held.keys()]).toEqual([B])
+        const retried = world({ held: { [B]: ["b1"] }, verdicts: { [B]: YES } })
+        expect(await releaseAdmittedRequests(RECIPIENT, retried.deps, NOW, { cursor: A })).toEqual({ judged: 1, released: 1, nextCursor: null })
     })
 
     it("pushes a pointer when the newest moved entry's body has not landed", async () => {

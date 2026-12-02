@@ -24,7 +24,7 @@ export interface ReleaseAdmittedResult {
     judged: number
     /** Senders with at least one entry moved into their pair mailbox. */
     released: number
-    /** Where to resume when `maxSenders` stopped the call; null once it reached the last held sender or a listing read failed. */
+    /** Where to resume when `maxSenders` stopped the call; null once it reached the last held sender. */
     nextCursor: string | null
 }
 
@@ -38,10 +38,12 @@ export interface ReleaseAdmittedResult {
  * A verdict can turn `yes` with no further put: the recipient's graph becomes
  * served, resolving `block-unknown`. Call this on that change.
  *
- * Idempotent, and never throws: a failed read leaves entries held. Anything
- * but `yes` leaves a sender where it is, so a sender the recipient does not
- * admit still never wakes the device; a Bsky block is mirrored by the
- * sender's next put, as before.
+ * Idempotent. A failed verdict read or move leaves that sender held. A
+ * failed listing read throws, so the caller retries from the same `cursor`
+ * rather than take the pass as finished; senders already moved stay moved.
+ * Anything but `yes` leaves a sender where it is, so a sender the recipient
+ * does not admit still never wakes the device; a Bsky block is mirrored by
+ * the sender's next put, as before.
  */
 export async function releaseAdmittedRequests(
     recipientDID: string,
@@ -59,12 +61,7 @@ export async function releaseAdmittedRequests(
             result.nextCursor = cursor
             return result
         }
-        let page
-        try {
-            page = await store.requestMailboxes(cursor, maxSenders - result.judged)
-        } catch {
-            return result
-        }
+        const page = await store.requestMailboxes(cursor, maxSenders - result.judged)
         for (const { key } of page.entries) {
             result.judged += 1
             const admission = await admissionOrUnavailable(deps.admission, key, recipientDID)

@@ -4,7 +4,7 @@
  * and gone with them.
  */
 import { env } from "cloudflare:test"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { Admission, MessageRef, Nonce, PairMailboxEvidence, PairMailboxKey } from "@germ-network/atproto-pmr-core"
 import type { PMREnv } from "../src/env"
 import type { PMRObject } from "../src/pmr-object"
@@ -416,6 +416,33 @@ describe("request-sender pair evidence", () => {
                 await pmr.alarm()
                 expect(await pass(pmr)).toBeUndefined()
                 expect(calls).toBe(2)
+            })
+        })
+
+        it("a step whose listing read fails keeps the pass at its cursor for the next alarm", async () => {
+            await inPMR(freshStub(), async (pmr) => {
+                await pmr.update({ did: "did:plc:owner", lastActive: 0 } as never)
+                await heldBy(pmr, did("a"), "a1", NO)
+                withAdmission(pmr, { [did("a")]: YES })
+                await pmr.releaseAdmitted()
+                const listing = pmr.requestMailboxes.bind(pmr)
+                const failing = pmr as unknown as { requestMailboxes: typeof listing }
+                failing.requestMailboxes = async () => {
+                    throw new Error("storage down")
+                }
+                const warned = vi.spyOn(console, "warn").mockImplementation(() => {})
+                try {
+                    await pmr.alarm()
+                } finally {
+                    warned.mockRestore()
+                }
+                expect(await pass(pmr)).toEqual({ cursor: null, seq: 1 })
+                expect(await pmr.list(did("a"), 10)).toEqual([])
+
+                failing.requestMailboxes = listing
+                await pmr.alarm()
+                expect((await pmr.list(did("a"), 10)).map((r) => r.messageId)).toEqual(["a1"])
+                expect(await pass(pmr)).toBeUndefined()
             })
         })
 
