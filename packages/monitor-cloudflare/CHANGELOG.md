@@ -1,5 +1,21 @@
 # @germ-network/atproto-pmr-monitor-cloudflare
 
+## 0.11.0
+
+### Minor Changes
+
+- [#118](https://github.com/germ-network/atproto-pmr/pull/118) [`3a5959f`](https://github.com/germ-network/atproto-pmr/commit/3a5959fedc76c6d7753323a555fcac6cd739572b) Thanks [@anna-germ](https://github.com/anna-germ)! - Release held request entries once the recipient admits their sender with no further put (GER-3719).
+
+  - `PMRObject.releaseAdmitted()` records a release pass and arms the object's alarm. The alarm re-judges the senders held for the owner a bounded step at a time (`RELEASE_MAX_SENDERS` per invocation) and moves each admitted sender's entries into its pair mailbox, delivering them live with one push per sender. A deployment turns it on by overriding `requestAdmission()`.
+  - The monitor reports DIDs whose graph became served through the new `MonitorIngest.onRequestReleaseOwners(owners)` hook, fed by an optional `served` callback on `summaryInputTracking`.
+  - `releaseAdmittedRequests` (core) does one release step. `d1AdmissionSource` takes an optional D1 `session`, so a release can read the primary.
+  - `PMRStore.promoteRequest` (optional) moves held entries as a `yes` put does; `admit` and it share one move.
+  - `deliverPush` accepts a null message and then sends the pointer-only wake; `deliverInOrder` is the shared live-then-push delivery.
+
+### Patch Changes
+
+- [#119](https://github.com/germ-network/atproto-pmr/pull/119) [`6568d53`](https://github.com/germ-network/atproto-pmr/commit/6568d53fa9d18a259f602cdda26b8bf839419f92) Thanks [@germ-mark](https://github.com/germ-mark)! - `kvSummaryIndexReader` and `kvMessagingKeyFirstSeenMany` read each `rec:` entry's index metadata with a per-key `getWithMetadata(key, "arrayBuffer")` instead of a bulk text read. Production KV fails a bulk text read of any non-UTF-8 value, and every `rec:` value is a binary CAR, so `GET /pmr/v1/summary` always failed and permission recency always read as unknown. `chk:` entries are still bulk-read.
+
 ## 0.10.0
 
 ### Minor Changes
