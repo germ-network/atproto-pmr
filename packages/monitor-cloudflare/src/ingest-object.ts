@@ -2,6 +2,13 @@ import { DurableObject } from "cloudflare:workers"
 import { DECLARATION_COLLECTION_NSID } from "@germ-network/atproto-pmr-core"
 import {
     applyInterestTransitions,
+    DEFAULT_DISPOSE_MAX_REFS,
+    DEFAULT_DISPOSE_SLICE_MS,
+    DISPOSE_CHUNK,
+    DisposeSlice,
+    drainOwedDisposals,
+    type MaintenanceStatus,
+    type OwedDisposal,
     compareRev,
     decodeEvent,
     fetchRecordCar,
@@ -2232,6 +2239,10 @@ export class MonitorIngest
         }
     }
 
+    private maintenanceStatusSync(): MaintenanceStatus {
+        throw new Error("unimplemented")
+    }
+
     /** Aggregate ingest progress for an operator; names no owed or held DID. */
     async ingestStatus(): Promise<MonitorIngestStatus> {
         const now = Date.now()
@@ -2250,6 +2261,7 @@ export class MonitorIngest
                 )
                 .one().n,
             followFrameFailures: this.followFrameFailuresSync(),
+            maintenance: this.maintenanceStatusSync(),
         }
     }
 
@@ -3191,6 +3203,28 @@ export class MonitorIngest
             )
             this.db.sql.exec("DELETE FROM rec_pending WHERE did = ?", did)
         })
+    }
+
+    // ---- DisposalIndex / OwedDisposalIndex --------------------------------
+
+    async disposalPage(did: string, limit: number): Promise<IndexedRecord[]> {
+        throw new Error("unimplemented")
+    }
+
+    async forgetRecords(records: readonly IndexedRecord[]): Promise<void> {
+        throw new Error("unimplemented")
+    }
+
+    async oweDisposal(did: string, atMs: number): Promise<void> {
+        throw new Error("unimplemented")
+    }
+
+    async owedDisposals(limit: number): Promise<OwedDisposal[]> {
+        throw new Error("unimplemented")
+    }
+
+    async completeDisposal(did: string): Promise<void> {
+        throw new Error("unimplemented")
     }
 
     // ---- SecondaryIntakeIndex ---------------------------------------------
@@ -4934,26 +4968,9 @@ export class MonitorIngest
             },
             didDocuments: this,
             interest: this,
-            secondaries: { dispose: (did) => this.disposeSecondaries(did) },
+            secondaries: this,
             nowMs: () => Date.now(),
         }
-    }
-
-    /** Every secondary snapshot and index row of `did`, for a repo found gone. */
-    private async disposeSecondaries(did: string): Promise<void> {
-        const store = kvSnapshotStore(this.env)
-        const refs = new Map<string, RecordRef>()
-        for (const r of await this.recordsOf(did)) {
-            if (r.collection === this.env.MONITOR_COLLECTION && r.rkey === "self") continue
-            refs.set(`${r.collection}/${r.rkey}`, r)
-        }
-        for (const r of monitorCollections(this.env)) {
-            refs.set(`${r.collection}/${r.rkey}`, { did, ...r })
-        }
-        for (const r of refs.values()) {
-            await store.deleteSecondary({ did, collection: r.collection, rkey: r.rkey })
-        }
-        await this.forgetSecondaries(did)
     }
 
     private secondaryDeps(): SecondaryDeps {
@@ -5543,7 +5560,18 @@ export class MonitorIngest
                 console.error("monitor: plc coverage publish failed", errorKind(err))
             }
             // Joins and leaves are applied ahead of the settles; each step
-            // fails alone so a directory outage cannot strand them.
+            // fails alone so a directory outage cannot strand them. Leaves and
+            // gone repos share one dispose slice, started when the first of
+            // them runs, so a huge graph drains over several alarms rather
+            // than starving the settles below.
+            let disposeSlice: DisposeSlice | undefined
+            const slice = () =>
+                (disposeSlice ??= new DisposeSlice(
+                    Date.now() + this.envInt(this.env.DISPOSE_SLICE_MS, DEFAULT_DISPOSE_SLICE_MS),
+                    this.envInt(this.env.DISPOSE_MAX_REFS, DEFAULT_DISPOSE_MAX_REFS),
+                    () => Date.now()
+                ))
+            const disposeChunk = this.envInt(this.env.DISPOSE_CHUNK, DISPOSE_CHUNK)
             for (const [name, step] of [
                 ["unregisters", () => this.applyExpiredUnregisters(Date.now())],
                 ["registration reconcile", () => this.reconcileRegistrations(Date.now())],
@@ -5557,6 +5585,7 @@ export class MonitorIngest
                                 index: this,
                                 snapshot: kvSnapshotStore(this.env),
                                 secondaries: monitorCollections(this.env),
+                                disposeChunk,
                                 didDocuments: this,
                                 nowMs: () => Date.now(),
                                 onSettled: async (did, settled) => {
@@ -5567,7 +5596,23 @@ export class MonitorIngest
                                     }
                                 },
                             },
-                            this.envInt(this.env.INTEREST_BATCH, 64)
+                            this.envInt(this.env.INTEREST_BATCH, 64),
+                            slice()
+                        ),
+                ],
+                [
+                    "owed disposals",
+                    () =>
+                        drainOwedDisposals(
+                            {
+                                index: this,
+                                owed: this,
+                                snapshot: kvSnapshotStore(this.env),
+                                secondaries: monitorCollections(this.env),
+                            },
+                            slice(),
+                            this.envInt(this.env.INTEREST_BATCH, 64),
+                            disposeChunk
                         ),
                 ],
             ] as const) {

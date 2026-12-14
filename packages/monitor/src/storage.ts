@@ -1083,3 +1083,36 @@ export interface FollowEdgeWriter {
     /** The followers of each subject, for the `owner_followers` re-count. */
     followersOf(subjects: readonly string[]): Promise<Map<string, string[]>>
 }
+
+/**
+ * A DID's secondaries disposed of a page at a time, so a large graph drains
+ * across alarms instead of restarting from its full list after a cancel.
+ */
+export interface DisposalIndex {
+    /** Up to `limit` of `did`'s indexed records other than the declaration. */
+    disposalPage(did: string, limit: number): Promise<IndexedRecord[]>
+    /**
+     * After their snapshots are deleted: drop these `records` rows, each only
+     * while still at the rev given, so a row re-stored meanwhile survives.
+     */
+    forgetRecords(records: readonly IndexedRecord[]): Promise<void>
+}
+
+/** A gone repo whose secondaries are still to be disposed of. */
+export interface OwedDisposal {
+    did: string
+    owedAtMs: number
+}
+
+/**
+ * Repo-gone disposals, owed durably and drained by the alarm. Storing a
+ * declaration or a secondary for the DID cancels its owed disposal: the
+ * repo is back, and the rows not yet drained are still its own.
+ */
+export interface OwedDisposalIndex {
+    /** The repo is gone: owe disposal of `did`'s secondaries and drop its `rec_pending` rows. */
+    oweDisposal(did: string, atMs: number): Promise<void>
+    /** Oldest owed first. */
+    owedDisposals(limit: number): Promise<OwedDisposal[]>
+    completeDisposal(did: string): Promise<void>
+}

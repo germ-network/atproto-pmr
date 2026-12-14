@@ -8,6 +8,7 @@ import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } fr
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { RecordNotFoundError } from "@germ-network/atproto-pmr-core"
 import {
+    DisposeSlice,
     applyInterestTransitions,
     intakeSecondary,
     intakePlcEvent,
@@ -600,8 +601,10 @@ const applyTransitions = (obj: MonitorIngest) =>
             didDocuments: obj,
             nowMs: () => Date.now(),
         },
-        64
+        64,
+        unbounded()
     )
+const unbounded = () => new DisposeSlice(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, () => Date.now())
 const settleOwed = (obj: MonitorIngest) => settleDue((obj as unknown as Internals).deps(), 32)
 const rows = <R extends Record<string, unknown>>(
     stub: DurableObjectStub<MonitorIngest>,
@@ -974,7 +977,8 @@ describe("joining and leaving interest", () => {
                     } as never,
                     nowMs: () => Date.now(),
                 },
-                64
+                64,
+                unbounded()
             )
             expect(await obj.revOf(did)).toBeNull()
             expect(await obj.dueTransitions(10)).toEqual([{ did, change: "join", epoch: 3 }])

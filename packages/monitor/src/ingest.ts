@@ -43,6 +43,7 @@ import {
     type SnapshotEntry,
     type SnapshotEvidence,
     type SnapshotWriter,
+    type OwedDisposalIndex,
 } from "./storage"
 import { errorKind } from "./log-safe"
 
@@ -163,11 +164,11 @@ export interface IngestDeps {
      */
     interest: Pick<InterestIndex, "inInterest" | "interestEpoch">
     /**
-     * Disposes every secondary snapshot and index row of a DID. Called when
-     * the declaration's fetch finds the repo itself gone, which takes the
-     * secondaries with it. Unset where no secondary is kept.
+     * Called when the declaration's fetch finds the repo itself gone, which
+     * takes the secondaries with it; the alarm drains what is owed. Unset
+     * where no secondary is kept.
      */
-    secondaries?: { dispose(did: string): Promise<void> }
+    secondaries?: Pick<OwedDisposalIndex, "oweDisposal">
     nowMs(): number
 }
 
@@ -422,7 +423,7 @@ export async function settle(
             // A followee with no declaration is the ordinary case: nothing is
             // recorded for it, so it stays on the non-holder cadence.
             await deps.index.clearPending(did, gen)
-            if (repoLevel) await deps.secondaries?.dispose(did)
+            if (repoLevel) await deps.secondaries?.oweDisposal(did, deps.nowMs())
             return "deleted"
         }
         // Only a permanent answer for a DID not yet marked deleted is news
@@ -430,7 +431,7 @@ export async function settle(
         const hardens = err.permanent && !(await deps.index.isDeleted(did))
         const reconfirm = !hardens && (await alreadyGone(deps, did))
         await settleDeletion(deps, did, err.permanent, quiet || reconfirm, "repo", gen)
-        if (repoLevel) await deps.secondaries?.dispose(did)
+        if (repoLevel) await deps.secondaries?.oweDisposal(did, deps.nowMs())
         return "deleted"
     }
     await recordFetchedDocument(deps, did, record.didDocument)

@@ -287,7 +287,7 @@ describe("a repo-level answer on the declaration path", () => {
                     ? ({ kind: "verified-absent" as const, key: KEY, rev: "3m1" })
                     : ({ kind: "unverifiable" as const }),
             interest: { inInterest: async () => true, interestEpoch: async () => 1 },
-            secondaries: { dispose },
+            secondaries: { oweDisposal: dispose },
             onDelete,
             nowMs: () => 1,
         } satisfies IngestDeps

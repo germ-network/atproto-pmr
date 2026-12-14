@@ -187,7 +187,7 @@ function harness(opts: {
         onRegression,
         onDelete,
         interest: { inInterest: async () => true, interestEpoch: async () => 0 },
-        secondaries: { dispose: async (did: string) => void disposed.push(did) },
+        secondaries: { oweDisposal: async (did: string) => void disposed.push(did) },
         nowMs: () => NOW,
     }
     const secondary: SecondaryDeps = {

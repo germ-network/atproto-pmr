@@ -72,6 +72,9 @@ export {
     type SigningKeyCacheWriter,
     type SnapshotStore,
     type InterestIndex,
+    type DisposalIndex,
+    type OwedDisposal,
+    type OwedDisposalIndex,
     type InterestTransition,
     type OwedRecord,
     type PendingRecordFetch,
@@ -97,6 +100,7 @@ export {
 export {
     PENDING_ATTEMPT_BUCKETS,
     type FollowFrameFailures,
+    type MaintenanceStatus,
     type MonitorIngestStatus,
     type MonitorIngestStatusRequest,
     type MonitorPendingDetail,
@@ -106,6 +110,16 @@ export {
 
 // The allow list and the secondary records it keeps.
 export { applyInterestTransitions, type InterestDeps } from "./interest"
+export {
+    DEFAULT_DISPOSE_MAX_REFS,
+    DEFAULT_DISPOSE_SLICE_MS,
+    DISPOSE_CHUNK,
+    DisposeSlice,
+    drainDisposal,
+    drainOwedDisposals,
+    type DisposeDeps,
+    type OwedDisposalDeps,
+} from "./dispose"
 export {
     disposeStrayOwnBlockProofs,
     intakeSecondary,
