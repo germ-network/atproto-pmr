@@ -2,6 +2,7 @@ import { heldFromEntries } from "./held-from-entries"
 import { describe, expect, it } from "vitest"
 import { RecordNotFoundError, verifyRecordProofOutcome } from "@germ-network/atproto-pmr-core"
 import { buildRepoCar, makeKey } from "../../core/test/fixtures/repo-car"
+import { DisposeSlice } from "../src/dispose"
 import { applyInterestTransitions } from "../src/interest"
 import { settle, type FetchedRecord, type IngestDeps, type SettledDeclaration } from "../src/ingest"
 import { refreshDue, type RefreshDeps } from "../src/refresh"
@@ -195,7 +196,7 @@ describe("onSettled", () => {
                     clearTransition: async () => void calls.push("clearTransition"),
                     forgetLeft: async () => void calls.push("forgetLeft"),
                 },
-                index: { recordsOf: async () => [] },
+                index: { disposalPage: async () => [], forgetRecords: async () => {} },
                 snapshot: {
                     deleteRecord: async () => void calls.push("deleteRecord"),
                     deleteSecondary: async () => {},
@@ -209,7 +210,8 @@ describe("onSettled", () => {
                         if (throws) throw new Error("index down")
                     },
             } as never,
-            10
+            10,
+            new DisposeSlice(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, () => 1)
         )
         return { applied, raised, calls }
     }

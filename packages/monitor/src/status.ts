@@ -40,6 +40,17 @@ export interface MonitorIngestStatus {
     gonePermanent: number
     /** Follow-stream frames whose handling threw, since the index was created. */
     followFrameFailures: FollowFrameFailures
+    maintenance: MaintenanceStatus
+}
+
+/** Whether the maintenance alarm is keeping up; an old `lastCompletedAtMs` is a stall. */
+export interface MaintenanceStatus {
+    /** `null` until a maintenance pass first completes. */
+    lastCompletedAtMs: number | null
+    transitionsQueued: number
+    oldestTransitionQueuedAtMs: number | null
+    disposalsOwed: number
+    oldestDisposalOwedAtMs: number | null
 }
 
 /**
