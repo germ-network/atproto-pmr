@@ -716,7 +716,7 @@ describe("listing queue and the alarm", () => {
             }
         })
         await alarm(s)
-        expect(seen.slice(0, 4)).toEqual(["dueMirror", "dueQueuedCount", "dueListings", "edgeOps"])
+        expect(seen.slice(0, 5)).toEqual(["dueListings", "dueMirror", "dueQueuedCount", "dueListings", "edgeOps"])
     })
 
     it("an owner listing's new followees join by the next re-count drain after their rows are written", async () => {

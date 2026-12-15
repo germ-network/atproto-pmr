@@ -16,9 +16,9 @@ export interface GraphMirrorIndex {
      * Up to `limit` DIDs whose standing differs from what was last mirrored,
      * a full diff in both directions: a DID known only to `graph_mirrored`
      * (its `holder_state` and `interest` rows dropped by a leave) comes back
-     * with an all-false `now`.
+     * with an all-false `now`. `only`, when given, restricts it to those DIDs; empty means none.
      */
-    dueMirror(limit: number): Promise<GraphMirrorTransition[]>
+    dueMirror(limit: number, only?: readonly string[]): Promise<GraphMirrorTransition[]>
     /**
      * Record `rows` as mirrored, once their batch committed: exactly the rows
      * given, never re-read, so a standing that changed during the D1 await
@@ -50,10 +50,16 @@ export interface GraphMirrorDeps {
  * has its edges pruned in that batch; the pruned edges' subjects are queued
  * for re-count when the rows are recorded, and a DID that stops being served
  * but stays in interest gets a mutual listing queued. Returns how many were
- * mirrored.
+ * mirrored. `only` restricts the pass to those DIDs, so a just-listed owner is
+ * served without waiting for the next full pass.
  */
-export async function mirrorGraph(deps: GraphMirrorDeps, limit: number): Promise<number> {
-    const transitions = await deps.index.dueMirror(limit)
+export async function mirrorGraph(
+    deps: GraphMirrorDeps,
+    limit: number,
+    only?: readonly string[]
+): Promise<number> {
+    if (only?.length === 0) return 0
+    const transitions = await deps.index.dueMirror(limit, only)
     if (transitions.length === 0) return 0
     const pruned = await deps.edges.mirror(transitions)
     await deps.index.markMirrored(

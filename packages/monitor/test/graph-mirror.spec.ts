@@ -50,4 +50,27 @@ describe("mirrorGraph listings", () => {
         ])
         expect(await mirrorGraph({ ...deps, listings: undefined }, 10)).toBe(1)
     })
+
+    it("a pass restricted to DIDs asks the index for only those DIDs", async () => {
+        const { deps } = mirror([{ now: row("did:a", { owner: true }), mirrored: null }])
+        const asked: (readonly string[] | undefined)[] = []
+        deps.index.dueMirror = async (_limit, only) => {
+            asked.push(only)
+            return [{ now: row("did:a", { owner: true }), mirrored: null }]
+        }
+        expect(await mirrorGraph(deps, 5, ["did:a"])).toBe(1)
+        expect(await mirrorGraph(deps, 5)).toBe(1)
+        expect(asked).toEqual([["did:a"], undefined])
+    })
+
+    it("a pass restricted to no DIDs mirrors nothing", async () => {
+        const { deps } = mirror([{ now: row("did:a", { owner: true }), mirrored: null }])
+        let asked = 0
+        deps.index.dueMirror = async () => {
+            asked += 1
+            return []
+        }
+        expect(await mirrorGraph(deps, 5, [])).toBe(0)
+        expect(asked).toBe(0)
+    })
 })

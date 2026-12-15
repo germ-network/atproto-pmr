@@ -174,16 +174,19 @@ export interface ListingIndex {
      * first), then queued ones, `stale` re-lists after every other reason.
      * Whether a queued one may begin is `runListings`' call, against
      * `inProgressCounts`. An `unlistable` DID is never due.
+     * `firstOwnerOnly`: only DIDs that own a graph whose owner listing has
+     * never completed.
      */
-    dueListings(nowMs: number, limit: number): Promise<QueuedListing[]>
+    dueListings(nowMs: number, limit: number, firstOwnerOnly?: boolean): Promise<QueuedListing[]>
     /**
      * Listings in progress by kind that hold a slot: due ones, and deferred
      * ones that hold staged rows. A deferred listing with nothing staged
      * holds none, so failing DIDs cannot fill the caps; staged rows exist
      * only after a successful fetch, so a deferred holder is waiting on a
-     * D1 failure, not on its DID.
+     * D1 failure, not on its DID. `firstOwnerOnly`: count only first owner
+     * listings' slots.
      */
-    inProgressCounts(): Promise<Record<ListingKind, number>>
+    inProgressCounts(firstOwnerOnly?: boolean): Promise<Record<ListingKind, number>>
     /** Queued listings due now and not in progress (the stale re-queue tops this up). */
     dueQueuedCount(nowMs: number): Promise<number>
     /**
@@ -416,6 +419,11 @@ export interface FollowBackfillConfig {
     retryMaxMs: number
     /** Consecutive permanent-class failures after which a DID is `unlistable`. */
     permanentFailuresBeforeUnlistable: number
+    /**
+     * Take only first owner listings and count only their slots, so a new
+     * owner is listed without waiting behind the queue or the shared caps.
+     */
+    firstOwnerOnly?: boolean
 }
 
 export type ListingOutcome =
@@ -575,7 +583,7 @@ function progressOf(
  * `listRecords` listings while `config.pagesPerAlarm` pages and the reserve
  * last. A queued listing begins only below its kind's in-progress cap. The
  * reserve is shared fairly: each draining listing first gets at most
- * reserve / count, then the remainder goes oldest first, so a large drain
+ * reserve / count, then the remainder goes in `dueListings` order, so a large drain
  * cannot keep a new owner listing from beginning. The kind is decided per
  * DID from its standing now; a DID out of interest is dropped. Returns how
  * each ended.
@@ -586,8 +594,8 @@ export async function runListings(
 ): Promise<ListingOutcome[]> {
     const reserveStart = deps.budget.remaining
     const dueLimit = 2 * (config.repos + config.listRecordsInProgress)
-    const due = await deps.listings.dueListings(deps.nowMs(), dueLimit)
-    const counts = { ...(await deps.listings.inProgressCounts()) }
+    const due = await deps.listings.dueListings(deps.nowMs(), dueLimit, config.firstOwnerOnly)
+    const counts = { ...(await deps.listings.inProgressCounts(config.firstOwnerOnly)) }
     const outcomes: ListingOutcome[] = []
     const index = new Map<string, number>()
     const record = (did: string, outcome: ListingOutcome): void => {
@@ -666,7 +674,7 @@ export async function runListings(
     }
 
     if (drained.length > 0 && config.statementReserve - (reserveStart - deps.budget.remaining) > 0) {
-        const again = await deps.listings.dueListings(deps.nowMs(), dueLimit)
+        const again = await deps.listings.dueListings(deps.nowMs(), dueLimit, config.firstOwnerOnly)
         for (const listing of again) {
             if (!drained.includes(listing.did)) continue
             if (listing.inProgress?.phase !== "drain") continue

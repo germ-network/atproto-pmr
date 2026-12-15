@@ -1213,6 +1213,36 @@ describe("follow listings", () => {
     })
 })
 
+describe("follow listings — first owners only", () => {
+    it("a first-owner run asks the index for first-owner listings and counts only their slots", async () => {
+        const h = harness()
+        const asked: { due: (boolean | undefined)[]; counts: (boolean | undefined)[] } = { due: [], counts: [] }
+        const index = h.deps.listings
+        const dueListings = index.dueListings.bind(index)
+        const inProgressCounts = index.inProgressCounts.bind(index)
+        index.dueListings = (now, limit, firstOwnerOnly) => {
+            asked.due.push(firstOwnerOnly)
+            return dueListings(now, limit, firstOwnerOnly)
+        }
+        index.inProgressCounts = (firstOwnerOnly) => {
+            asked.counts.push(firstOwnerOnly)
+            return inProgressCounts(firstOwnerOnly)
+        }
+        h.owners.add("did:plc:new")
+        h.listings.queue("did:plc:new")
+        await run(h, { firstOwnerOnly: true })
+        expect(asked.due.length).toBeGreaterThan(0)
+        expect(asked.due.every((f) => f === true)).toBe(true)
+        expect(asked.counts).toEqual([true])
+
+        asked.due.length = 0
+        asked.counts.length = 0
+        await run(h)
+        expect(asked.due.every((f) => !f)).toBe(true)
+        expect(asked.counts.every((f) => !f)).toBe(true)
+    })
+})
+
 describe("follow stream gap", () => {
     const LOOKBACK = 36 * 3_600_000
 

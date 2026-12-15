@@ -258,8 +258,20 @@ const RECOUNT_DRAIN_BATCH = 1000
 const OWNER_RECONCILE_BATCH = 200
 /** `listRecords` pages all listings together take per alarm. */
 const LISTING_PAGES_PER_ALARM = 200
-/** `listRecords` listings (mutual, and at most one paged owner) in progress at once. */
+/** `listRecords` listings (mutual, and at most one paged owner per pass) in progress at once. */
 const LISTRECORDS_IN_PROGRESS = 100
+/** Records per `listRecords` page, as the listing counts pages. */
+const LISTING_PAGE_SIZE = 100
+/** `listRecords` pages a first-owner pass takes. */
+const FIRST_LISTING_PAGES = 20
+/** Owner repos one maintenance alarm's first-owner pass fetches. */
+const FIRST_LISTING_REPOS_MAINTENANCE = 2
+/** How long after losing a graph a DID regaining it is kept off the first-owner fast path. */
+const FIRST_LISTING_REFLIP_MS = 600_000
+/** Statements maintenance's first-owner step may spend, leaving the shared steps their budget during a burst. */
+const FIRST_LISTING_MAINTENANCE_RESERVE = 150
+/** Owner repos one prompt pass fetches: it delays the next pass's key drain and settle, so it is kept to one. */
+const FIRST_LISTING_REPOS_PROMPT = 1
 /** Stale listings queued per alarm, counting what is already due. */
 const STALE_RELIST_PER_ALARM = 200
 /** Consecutive getRepo timeouts after which an owner is listed by pages; for a `listRecords` listing, fetch failures after which it is unlistable. */
@@ -431,6 +443,8 @@ export class MonitorIngest
     private draining: Promise<boolean> | null = null
     private storageQueue: Promise<void> = Promise.resolve()
     private alarmPass: Promise<void> | null = null
+    /** Owners whose first listing completed and who are not yet mirrored to D1; lost on eviction, which the next full mirror covers. */
+    private newlyServed = new Set<string>()
     private alarmReconcile: Promise<void> | null = null
     private alarmReconcileAgain = false
     /** The cursor this connection resumed from, until its first timed frame has been checked. */
@@ -731,6 +745,13 @@ export class MonitorIngest
                     .toArray().length === 0
             ) {
                 this.db.sql.exec("ALTER TABLE listings ADD COLUMN progress_collection TEXT")
+            }
+            if (
+                this.db.sql
+                    .exec("SELECT 1 FROM pragma_table_info('listings') WHERE name = 'owner_lost_at'")
+                    .toArray().length === 0
+            ) {
+                this.db.sql.exec("ALTER TABLE listings ADD COLUMN owner_lost_at INTEGER")
             }
             if (
                 this.db.sql
@@ -1539,9 +1560,33 @@ export class MonitorIngest
         const owns = this.ownsSync(did)
         if (owns === ownedBefore) return
         if (!owns) {
-            this.db.sql.exec("UPDATE listings SET owner_listed_at = NULL WHERE did = ?", did)
+            this.db.sql.exec("UPDATE listings SET owner_listed_at = NULL, owner_lost_at = ?2 WHERE did = ?1", did, atMs)
         }
         if (want) this.queueListingSync(did, atMs, "ownership")
+        if (owns && !this.lostRecentlySync(did, atMs)) this.requestFirstListingSync(Date.now())
+    }
+
+    /** Whether `did` lost ownership of a graph within the reflip window before `atMs`, so a toggling declaration is not given the fast path each time. */
+    private lostRecentlySync(did: string, atMs: number): boolean {
+        return (
+            this.db.sql
+                .exec("SELECT 1 FROM listings WHERE did = ? AND owner_lost_at > ?", did, atMs - FIRST_LISTING_REFLIP_MS)
+                .toArray().length > 0
+        )
+    }
+
+    /** Wake a prompt pass to list a new owner; an earlier request stands. Never `now`, so a manual alarm still runs maintenance. */
+    private requestFirstListingSync(nowMs: number): void {
+        const requested = nowMs + this.promptWakeDelayMs()
+        const prior = this.firstListingAt()
+        const next = prior > 0 ? Math.min(prior, requested) : requested
+        if (next !== prior) this.setMeta("first_listing_at", String(next))
+    }
+
+    /** When a prompt pass is wanted to list a new owner, or 0 for none. */
+    private firstListingAt(): number {
+        const at = Number(this.metaOf("first_listing_at"))
+        return Number.isFinite(at) && at > 0 ? at : 0
     }
 
     /** Ownership of a graph by policy: registered under `registered`, held under `everyone`. */
@@ -2552,6 +2597,7 @@ export class MonitorIngest
             )
             this.setRegisteredSync(did, true, nowMs)
         })
+        await this.requestPromptWakeBestEffort()
     }
 
     /**
@@ -3431,7 +3477,7 @@ export class MonitorIngest
     // gap re-queue was done for.
 
     /** Scans `listing_requeue` (a queue of at most a few hundred due rows beside the idle ones), so it is not indexed. */
-    async dueListings(nowMs: number, limit: number): Promise<QueuedListing[]> {
+    async dueListings(nowMs: number, limit: number, firstOwnerOnly = false): Promise<QueuedListing[]> {
         return this.db.sql
             .exec<QueueSqlRow>(
                 "SELECT q.did AS did, q.attempts, q.not_before, q.timeouts, q.permanent_failures, " +
@@ -3440,8 +3486,13 @@ export class MonitorIngest
                     "l.progress_began_at, l.progress_pages " +
                     "FROM listing_requeue q LEFT JOIN listings l ON l.did = q.did " +
                     "WHERE q.unlistable = 0 AND q.not_before <= ?1 " +
-                    "ORDER BY l.progress_kind IS NULL, q.low_priority, " +
-                    "COALESCE(l.progress_began_at, q.queued_at), q.queued_at, q.did LIMIT ?2",
+                    (firstOwnerOnly ? this.firstOwnerSql() : "") +
+                    (firstOwnerOnly
+                        ? "ORDER BY l.progress_kind IS NULL, " +
+                          "COALESCE((SELECT i.registered FROM interest i WHERE i.did = q.did), 0) DESC, " +
+                          "q.queued_at DESC, q.did LIMIT ?2"
+                        : "ORDER BY l.progress_kind IS NULL, q.low_priority, " +
+                          "COALESCE(l.progress_began_at, q.queued_at), q.queued_at, q.did LIMIT ?2"),
                 nowMs,
                 limit
             )
@@ -3449,7 +3500,42 @@ export class MonitorIngest
             .map(queuedListing)
     }
 
-    async inProgressCounts(): Promise<Record<ListingKind, number>> {
+    /** Restricts a query over `listing_requeue q` and `listings l` to DIDs that own a graph by policy with no completed owner listing. */
+    private firstOwnerSql(): string {
+        const owns =
+            this.interestPolicy() === "registered"
+                ? "EXISTS (SELECT 1 FROM interest i WHERE i.did = q.did AND i.registered = 1)"
+                : "EXISTS (SELECT 1 FROM holder_state h WHERE h.did = q.did AND h.state = 'held')"
+        const reflipBefore = Math.floor(Date.now() - FIRST_LISTING_REFLIP_MS)
+        return `AND l.owner_listed_at IS NULL AND (l.owner_lost_at IS NULL OR l.owner_lost_at <= ${reflipBefore}) AND ${owns} `
+    }
+
+    /**
+     * Whether a due, in-progress first owner is still within the page count its
+     * collection's cap implies. A paged fetch past that count (a source that
+     * never ends its pages) does not keep the prompt chain going; maintenance
+     * continues it. A deferred listing is not due, so it cannot hold others back.
+     */
+    private firstListingChainable(): boolean {
+        const pages = (max: number) => Math.ceil(max / LISTING_PAGE_SIZE)
+        return (
+            this.db.sql
+                .exec(
+                    "SELECT 1 FROM listings l JOIN listing_requeue q ON q.did = l.did " +
+                        "WHERE l.progress_kind IS NOT NULL AND q.unlistable = 0 AND q.not_before <= ?3 " +
+                        "AND NOT (l.progress_kind = 'owner-paged' AND l.progress_pages > " +
+                        "CASE WHEN COALESCE(l.progress_collection, 'follow') = 'follow' THEN ?1 ELSE ?2 END) " +
+                        this.firstOwnerSql() +
+                        "LIMIT 1",
+                    pages(this.envInt(this.env.MAX_FOLLOWS, 20_000)),
+                    pages(this.envInt(this.env.MAX_BLOCKS, 20_000)),
+                    Date.now()
+                )
+                .toArray().length > 0
+        )
+    }
+
+    async inProgressCounts(firstOwnerOnly = false): Promise<Record<ListingKind, number>> {
         const counts: Record<ListingKind, number> = { "owner-repo": 0, "owner-paged": 0, mutual: 0 }
         const rows = this.db.sql
             .exec<{ kind: ListingKind; n: number }>(
@@ -3457,6 +3543,7 @@ export class MonitorIngest
                     "JOIN listing_requeue q ON q.did = l.did " +
                     "WHERE l.progress_kind IS NOT NULL AND q.unlistable = 0 " +
                     "AND (q.not_before <= ?1 OR EXISTS (SELECT 1 FROM listing_stage s WHERE s.did = l.did)) " +
+                    (firstOwnerOnly ? this.firstOwnerSql() : "") +
                     "GROUP BY l.progress_kind",
                 Date.now()
             )
@@ -3662,7 +3749,8 @@ export class MonitorIngest
         gen: number,
         done: { beganAtMs: number; nowMs: number; subjects: readonly string[] }
     ): Promise<boolean> {
-        return this.ctx.storage.transactionSync(() => {
+        let served = false
+        const completed = this.ctx.storage.transactionSync(() => {
             const progress = this.db.sql
                 .exec<{ kind: ListingKind; first: number }>(
                     "SELECT progress_kind AS kind, owner_listed_at IS NULL AS first FROM listings " +
@@ -3674,6 +3762,7 @@ export class MonitorIngest
             if (progress === undefined) return false
             const ownerKind = progress.kind !== "mutual"
             const owns = ownerKind && this.ownsSync(did)
+            served = owns && progress.first === 1
             this.db.sql.exec(
                 "UPDATE listings SET listed_at = ?2, owner_listed_at = CASE " +
                     "WHEN ?3 = 'mutual' THEN NULL WHEN ?4 = 1 THEN ?2 ELSE owner_listed_at END WHERE did = ?1",
@@ -3706,6 +3795,8 @@ export class MonitorIngest
             this.queueRecountSync(done.subjects, done.nowMs)
             return true
         })
+        if (completed && served) this.newlyServed.add(did)
+        return completed
     }
 
     /**
@@ -4002,7 +4093,7 @@ export class MonitorIngest
      * served flag: ownership by policy and a completed owner listing
      * (`listings.owner_listed_at`).
      */
-    private standingSql(): string {
+    private standingSql(only?: readonly string[]): string {
         const owns =
             this.interestPolicy() === "registered"
                 ? "COALESCE(i.registered, 0)"
@@ -4012,8 +4103,11 @@ export class MonitorIngest
             `CASE WHEN l.owner_listed_at IS NOT NULL AND ${owns} = 1 THEN 1 ELSE 0 END AS owner, ` +
             "COALESCE(h.state = 'held', 0) AS holder, " +
             "COALESCE(i.member, 0) AS member, COALESCE(i.registered, 0) AS registered " +
-            "FROM (SELECT did FROM interest UNION SELECT did FROM holder_state " +
-            "UNION SELECT did FROM graph_mirrored) c " +
+            "FROM (" +
+            ["interest", "holder_state", "graph_mirrored"]
+                .map((t) => `SELECT did FROM ${t}${only === undefined ? "" : ` WHERE did IN (SELECT value FROM json_each(?1))`}`)
+                .join(" UNION ") +
+            ") c " +
             "LEFT JOIN holder_state h ON h.did = c.did " +
             "LEFT JOIN interest i ON i.did = c.did " +
             "LEFT JOIN listings l ON l.did = c.did "
@@ -4024,17 +4118,18 @@ export class MonitorIngest
      * Scans every DID in `interest`, `holder_state` and `graph_mirrored` on
      * each call: the same order of rows as the refresh scan, once per alarm.
      */
-    async dueMirror(limit: number): Promise<GraphMirrorTransition[]> {
+    async dueMirror(limit: number, only?: readonly string[]): Promise<GraphMirrorTransition[]> {
         const rows = this.db.sql
             .exec<MirrorSqlRow & PriorSqlRow>(
                 "SELECT s.*, m.did AS m_did, m.owner AS m_owner, m.holder AS m_holder, " +
                     "m.member AS m_member, m.registered AS m_registered FROM (" +
-                    this.standingSql() +
+                    this.standingSql(only) +
                     ") s LEFT JOIN graph_mirrored m ON m.did = s.did " +
                     "WHERE COALESCE(m.inflight, 0) = 1 OR s.owner <> COALESCE(m.owner, 0) " +
                     "OR s.holder <> COALESCE(m.holder, 0) " +
                     "OR s.member <> COALESCE(m.member, 0) OR s.registered <> COALESCE(m.registered, 0) " +
-                    "ORDER BY s.did LIMIT ?",
+                    "ORDER BY s.did LIMIT ?2",
+                only === undefined ? null : JSON.stringify(only),
                 limit
             )
             .toArray()
@@ -4128,16 +4223,22 @@ export class MonitorIngest
      */
     private async runGraphSteps(): Promise<void> {
         const budget = statementBudget(this.envInt(this.env.GRAPH_STATEMENT_BUDGET, 1000))
-        const edges = summaryInputTracking(
-            d1FollowEdgeWriter(this.env.graph!, budget),
-            (change) => this.reportSummaryInputs(change),
-            (owners) => this.onRequestReleaseOwners(owners)
-        )
+        const { edges, deps } = this.graphDeps(budget)
         const blocks = d1BlockEdgeWriter(this.env.graph!, budget)
-        const deps = { index: this, listings: this, edges, nowMs: () => Date.now(), budget }
         const owners = { edges, interest: this, nowMs: deps.nowMs }
         const reserve = this.listingReserve()
         for (const [name, step] of [
+            [
+                "first-owner listings",
+                () =>
+                    runListings(
+                        this.listingDeps(edges, budget),
+                        this.firstOwnerListingConfig(
+                            FIRST_LISTING_REPOS_MAINTENANCE,
+                            Math.min(FIRST_LISTING_MAINTENANCE_RESERVE, this.listingReserve())
+                        )
+                    ),
+            ],
             [
                 "graph mirror",
                 () =>
@@ -4161,6 +4262,13 @@ export class MonitorIngest
                     }),
             ],
             ["listings", () => runListings(this.listingDeps(edges, budget), this.listingConfig())],
+            [
+                "newly served mirror",
+                async () => {
+                    await this.mirrorNewlyServed(deps)
+                    if (this.newlyServed.size > 0) this.requestFirstListingSync(Date.now())
+                },
+            ],
             [
                 "edge flush",
                 () =>
@@ -4187,6 +4295,28 @@ export class MonitorIngest
         }
     }
 
+    private graphDeps(budget: StatementBudget) {
+        const edges = summaryInputTracking(
+            d1FollowEdgeWriter(this.env.graph!, budget),
+            (change) => this.reportSummaryInputs(change),
+            (owners) => this.onRequestReleaseOwners(owners)
+        )
+        return { edges, deps: { index: this, listings: this, edges, nowMs: () => Date.now(), budget } }
+    }
+
+    /** Serve the owners whose first listing just completed, as far as the budget allows; returns how many it attempted. A batch the D1 write fails stays owed. */
+    private async mirrorNewlyServed(deps: GraphMirrorDeps & { budget: StatementBudget }): Promise<number> {
+        const limit = Math.min(
+            this.newlyServed.size,
+            Math.floor(deps.budget.remaining / MIRROR_STATEMENTS_PER_DID)
+        )
+        if (limit <= 0) return 0
+        const batch = [...this.newlyServed].slice(0, limit)
+        await mirrorGraph(deps, limit, batch)
+        for (const did of batch) this.newlyServed.delete(did)
+        return batch.length
+    }
+
     private listingReserve(): number {
         return this.envInt(this.env.FOLLOW_LISTING_STATEMENT_RESERVE, 400)
     }
@@ -4205,6 +4335,18 @@ export class MonitorIngest
             retryBaseMs: LISTING_RETRY_BASE_MS,
             retryMaxMs: LISTING_RETRY_MAX_MS,
             permanentFailuresBeforeUnlistable: FOLLOW_UNLISTABLE_AFTER,
+        }
+    }
+
+    /** A pass over first owner listings only, on slots of its own. */
+    private firstOwnerListingConfig(repos: number, reserve = this.listingReserve()): FollowBackfillConfig {
+        return {
+            ...this.listingConfig(),
+            statementReserve: reserve,
+            repos,
+            listRecordsInProgress: 1,
+            pagesPerAlarm: FIRST_LISTING_PAGES,
+            firstOwnerOnly: true,
         }
     }
 
@@ -4339,11 +4481,16 @@ export class MonitorIngest
                       ? 0
                       : Math.max(pending.earliest, declarationCooldown)
                 const keyAt = keysRemain ? Math.max(promptDeadline, keyCooldown) : 0
+                const firstAt = this.firstListingAt()
+                const firstListingWake = firstAt > 0
+                    ? firstAt > now ? firstAt : now + this.promptWakeDelayMs()
+                    : 0
                 const maintenanceWake = maintenanceAt > now ? maintenanceAt : maintenanceAt > 0 ? now + this.promptWakeDelayMs() : 0
                 const candidates = [
                     maintenanceWake,
                     keyAt,
                     pendingAt,
+                    firstListingWake,
                     existingAlarm !== null && existingAlarm > now ? existingAlarm : 0,
                 ].filter((value) => value > 0)
                 if (candidates.length === 0) {
@@ -4432,11 +4579,45 @@ export class MonitorIngest
                 else this.clearCooldownSync("key")
             }
             await this.settleDeclarationBatch()
+            await this.listFirstOwnersPrompt()
         })().finally(async () => {
             this.alarmPass = null
             await this.reconcileAlarm()
         })
         return this.alarmPass
+    }
+
+    /**
+     * List and serve the owner a flip just made, if one is waiting. The key is
+     * cleared before the run, so a flip during it keeps its own wake; an owner
+     * served here, or one still draining or just switched to pages, asks for
+     * another pass; it ends at the first pass that does neither. A paged fetch
+     * more than a collection's cap of pages deep stops the chain instead, so a
+     * source that never ends its pages is left to maintenance.
+     */
+    private async listFirstOwnersPrompt(): Promise<void> {
+        if (this.firstListingAt() === 0) return
+        this.setMeta("first_listing_at", null)
+        const budget = statementBudget(this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2)
+        const { edges, deps } = this.graphDeps(budget)
+        let progressed = false
+        try {
+            const outcomes = await runListings(
+                this.listingDeps(edges, budget),
+                this.firstOwnerListingConfig(FIRST_LISTING_REPOS_PROMPT)
+            )
+            progressed =
+                outcomes.includes("switched-to-paged") ||
+                (outcomes.includes("in-progress") && this.firstListingChainable())
+        } catch (err) {
+            console.error("monitor: first-owner listing failed", errorKind(err))
+        }
+        try {
+            const served = await this.mirrorNewlyServed(deps)
+            if (served > 0 || progressed) this.requestFirstListingSync(Date.now())
+        } catch (err) {
+            console.error("monitor: first-owner mirror failed", errorKind(err))
+        }
     }
 
     /** One bounded declaration dispatch with its own cooldown and progress accounting. */
@@ -5571,7 +5752,9 @@ export class MonitorIngest
         const promptAt = Number(this.metaOf("prompt_at"))
         const maintenanceDue = Number.isFinite(maintenanceAt) && maintenanceAt > 0 && maintenanceAt <= now
         const promptDue = Number.isFinite(promptAt) && promptAt > 0 && promptAt <= now
-        if (!maintenanceDue && promptDue) {
+        const firstAt = this.firstListingAt()
+        const firstListingDue = firstAt > 0 && firstAt <= now
+        if (!maintenanceDue && (promptDue || firstListingDue)) {
             await this.runPromptPass(now)
             return
         }
@@ -5581,6 +5764,7 @@ export class MonitorIngest
             this.ctx.storage.transactionSync(() => this.setMeta("prompt_at", null))
         }
         this.warnIfMaintenanceOverdue(now)
+        let graphStepsMs: number | null = null
         try {
             if (this.socket === null) await this.connect()
         } finally {
@@ -5818,17 +6002,20 @@ export class MonitorIngest
                     this.envInt(this.env.WINDOW_RETENTION_SECONDS, 604_800) * 1000,
                 nowMs: () => Date.now(),
             })
+            const graphStartedAt = Date.now()
             try {
                 await this.runGraphSteps()
             } catch (err) {
                 console.error("monitor: graph steps failed", errorKind(err))
             }
+            graphStepsMs = Date.now() - graphStartedAt
           } finally {
             const interval = Number.parseInt(this.env.WATCHDOG_INTERVAL_MS, 10)
             if (Number.isFinite(interval) && interval > 0) {
                 this.setMeta("maintenance_at", String(Date.now() + interval))
             }
             this.setMeta("maintenance_completed_at", String(Date.now()))
+            console.log("monitor: maintenance", { elapsedMs: Date.now() - now, graphStepsMs })
             await this.reconcileAlarm()
           }
         }
