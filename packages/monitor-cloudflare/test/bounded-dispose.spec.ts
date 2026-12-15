@@ -1,7 +1,9 @@
-import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test"
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { RecordNotFoundError } from "@germ-network/atproto-pmr-core"
 import {
+    DisposeSlice,
+    drainOwedDisposals,
     settle,
     type FetchedRecord,
     type IngestDeps,
@@ -280,6 +282,37 @@ describe("bounded dispose in the ingest object", () => {
         expect(await liveKeys(owedKeys)).toBe(CHUNK)
     })
 
+    it("an owed DID keeps its declaration row through the drain", async () => {
+        const stub = everyoneStub()
+        const did = uniqDid()
+        await inObj(stub, async (obj) => {
+            await obj.complete(did, "3m1", 1_000, VERIFIED)
+            await obj.clearTransition(did, 1)
+            await seedBlocks(obj, did, 3)
+            await obj.oweDisposal(did, 1_000)
+            expect(
+                await drainOwedDisposals(
+                    { index: obj, owed: obj, snapshot: kvSnapshotStore(testEnv), secondaries: [] },
+                    new DisposeSlice(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, () => 0),
+                    10
+                )
+            ).toBe(1)
+        })
+        expect(
+            await rows(stub, `SELECT collection, rkey FROM records WHERE did = '${did}'`)
+        ).toEqual([{ collection: testEnv.MONITOR_COLLECTION, rkey: "self" }])
+    })
+
+    it("owing again keeps the first owed time", async () => {
+        const stub = everyoneStub()
+        const did = uniqDid()
+        await inObj(stub, async (obj) => {
+            await obj.oweDisposal(did, 1_000)
+            await obj.oweDisposal(did, 9_000)
+            expect(await obj.owedDisposals(10)).toEqual([{ did, owedAtMs: 1_000 }])
+        })
+    })
+
     it("a leave forgets any owed disposal for the DID", async () => {
         const stub = everyoneStub()
         const did = uniqDid()
@@ -334,6 +367,19 @@ describe("maintenance status", () => {
             await obj.completeDeletion(did, 2_000, false)
             expect((await obj.ingestStatus()).maintenance.oldestTransitionQueuedAtMs).toBe(1234)
         })
+    })
+
+    it("transitions queued before the column existed count from the migration", async () => {
+        const stub = everyoneStub()
+        const did = uniqDid()
+        const before = Date.now()
+        await inObj(stub, async (obj) => {
+            obj.db.sql.exec("ALTER TABLE interest_transitions DROP COLUMN queued_at")
+            obj.db.sql.exec("INSERT INTO interest_transitions (did, change, epoch) VALUES (?, 'leave', 1)", did)
+        })
+        await evictDurableObject(stub)
+        const status = await inObj(stub, (obj) => obj.ingestStatus())
+        expect(status.maintenance.oldestTransitionQueuedAtMs).toBeGreaterThanOrEqual(before)
     })
 
     it("does not log a recently completed maintenance pass", async () => {

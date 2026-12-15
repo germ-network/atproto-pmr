@@ -633,6 +633,7 @@ export class MonitorIngest
                     .toArray().length === 0
             ) {
                 this.db.sql.exec("ALTER TABLE interest_transitions ADD COLUMN queued_at INTEGER")
+                this.db.sql.exec("UPDATE interest_transitions SET queued_at = ?", Date.now())
             }
             if (
                 this.db.sql

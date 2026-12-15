@@ -27,16 +27,20 @@ function world(opts: { failRkeys?: Set<string> } = {}) {
     const rows: IndexedRecord[] = []
     const calls: string[] = []
     const snapshots = new Set<string>()
+    const pages: string[] = []
+    const attempts: string[] = []
     const owed = new Map<string, number>()
     const failing = opts.failRkeys ?? new Set<string>()
     const index = {
-        disposalPage: async (did: string, limit: number) =>
+        disposalPage: async (did: string, limit: number) => (
+            pages.push(did),
             rows
                 .filter(
                     (r) => r.did === did && !(r.collection === "decl" && r.rkey === "self")
                 )
                 .sort((a, b) => a.rkey.localeCompare(b.rkey))
-                .slice(0, limit),
+                .slice(0, limit)
+        ),
         forgetRecords: async (gone: readonly IndexedRecord[]) => {
             for (const g of gone) {
                 calls.push(`forget:${g.rkey}`)
@@ -53,6 +57,7 @@ function world(opts: { failRkeys?: Set<string> } = {}) {
     }
     const snapshot = {
         deleteSecondary: async (ref: { rkey: string }) => {
+            attempts.push(ref.rkey)
             if (failing.has(ref.rkey)) throw new Error("kv down")
             calls.push(`delete:${ref.rkey}`)
             snapshots.delete(ref.rkey)
@@ -72,7 +77,7 @@ function world(opts: { failRkeys?: Set<string> } = {}) {
             snapshots.add(rkey)
         }
     }
-    return { rows, calls, snapshots, owed, index, snapshot, owedIndex, add }
+    return { rows, calls, pages, attempts, snapshots, owed, index, snapshot, owedIndex, add }
 }
 
 describe("DisposeSlice", () => {
@@ -151,7 +156,14 @@ describe("drainDisposal", () => {
         const s = slice(100)
         expect(await drainDisposal(w, DID, s, 3)).toBe("more")
         expect(w.rows.map((r) => r.rkey)).toEqual(["k0001"])
-        expect(s.allowance(100)).toBe(98)
+        expect(s.allowance(100)).toBe(97)
+    })
+
+    it("stops after the chunk in which a delete failed", async () => {
+        const w = world({ failRkeys: new Set(["k0001"]) })
+        w.add(DID, 3)
+        expect(await drainDisposal(w, DID, slice(100), 2)).toBe("more")
+        expect(w.pages).toEqual([DID])
     })
 
     it("never touches the declaration's row", async () => {
@@ -218,6 +230,30 @@ describe("drainOwedDisposals", () => {
         expect(w.owed.has("did:plc:b")).toBe(false)
     })
 
+    it("when every delete fails, only the first owed DID runs a chunk in a slice whose deadline has passed", async () => {
+        const w = world({ failRkeys: new Set(["a0000", "a0001", "b0000", "b0001", "c0000", "c0001"]) })
+        for (const [did, prefix] of [["did:plc:a", "a"], ["did:plc:b", "b"], ["did:plc:c", "c"]] as const) {
+            w.add(did, 2, prefix)
+            w.owed.set(did, 1)
+        }
+        expect(await drainOwedDisposals(deps(w), slice(100, 10, () => 99), 10, 2)).toBe(0)
+        expect(w.attempts).toEqual(["a0000", "a0001"])
+    })
+
+    it("a singleton delete that does not fit the slice leaves the DID owed until the next call", async () => {
+        const w = world()
+        w.owed.set(DID, 1)
+        const d = deps(w)
+        d.secondaries = [{ collection: "single", rkey: "s1" }, { collection: "single", rkey: "s2" }] as never
+        const tight = slice(2)
+        tight.spend(1)
+        expect(await drainOwedDisposals(d, tight, 10, 5)).toBe(0)
+        expect(w.owed.has(DID)).toBe(true)
+        expect(w.attempts).toEqual([])
+        expect(await drainOwedDisposals(d, slice(2), 10, 5)).toBe(1)
+        expect(w.attempts).toEqual(["s1", "s2"])
+    })
+
     it("stops starting DIDs once the slice is spent", async () => {
         const w = world()
         w.add("did:plc:a", 3)
@@ -270,6 +306,34 @@ describe("applyInterestTransitions under a dispose slice", () => {
         expect(t.queue).toHaveLength(0)
         expect(t.events).toEqual([`forget:${DID}`, `settled:${DID}:null`, `clear:${DID}`])
         expect(t.w.calls).toContain(`deleteRecord:${DID}`)
+    })
+
+    it("when every delete fails, only the first leave runs a chunk in a slice whose deadline has passed", async () => {
+        const t = interestWorld([
+            { did: "did:plc:a", change: "leave", epoch: 1 },
+            { did: "did:plc:b", change: "leave", epoch: 1 },
+            { did: "did:plc:c", change: "leave", epoch: 1 },
+        ])
+        const failing = new Set(["a0000", "b0000", "c0000"])
+        const real = t.w.snapshot.deleteSecondary
+        t.deps.snapshot = { ...t.w.snapshot, deleteSecondary: async (ref: { rkey: string }) => (failing.has(ref.rkey) ? (t.w.attempts.push(ref.rkey), Promise.reject(new Error("kv"))) : real(ref)) } as never
+        t.w.add("did:plc:a", 1, "a")
+        t.w.add("did:plc:b", 1, "b")
+        t.w.add("did:plc:c", 1, "c")
+        expect(await applyInterestTransitions(t.deps, 10, slice(100, 10, () => 99))).toBe(0)
+        expect(t.w.attempts).toEqual(["a0000"])
+    })
+
+    it("a leave whose tail does not fit the slice stays queued and finishes on the next call", async () => {
+        const t = interestWorld([{ did: DID, change: "leave", epoch: 1 }])
+        t.deps.secondaries = [{ collection: "single", rkey: "s1" }] as never
+        const tight = slice(2)
+        tight.spend(1)
+        expect(await applyInterestTransitions(t.deps, 10, tight)).toBe(0)
+        expect(t.queue).toHaveLength(1)
+        expect(t.events).toEqual([])
+        expect(await applyInterestTransitions(t.deps, 10, slice(2))).toBe(1)
+        expect(t.events).toEqual([`forget:${DID}`, `settled:${DID}:null`, `clear:${DID}`])
     })
 
     it("joins queued behind an unfinished leave still apply in the same tick", async () => {

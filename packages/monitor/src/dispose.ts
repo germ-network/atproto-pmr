@@ -50,7 +50,7 @@ export class DisposeSlice {
         return Math.max(0, Math.min(want, this.maxRefs - this.spent))
     }
 
-    /** Records a chunk actually deleted. */
+    /** Records a chunk attempted to delete, whether or not each delete succeeded. */
     spend(refs: number): void {
         this.spent += refs
     }
@@ -84,7 +84,7 @@ export async function drainDisposal(
         )
         const deleted = page.filter((_, i) => results[i]?.status === "fulfilled")
         await deps.index.forgetRecords(deleted)
-        slice.spend(deleted.length)
+        slice.spend(page.length)
         if (deleted.length < page.length) return "more"
     }
 }
@@ -114,12 +114,14 @@ export async function drainOwedDisposals(
                 if (slice.allowance(chunk) <= 0) break
                 continue
             }
+            const orphans: { did: string; collection: string; rkey: string }[] = []
             for (const r of deps.secondaries) {
                 const ref = { did, collection: r.collection, rkey: r.rkey }
-                if ((await deps.index.secondaryRevOf(ref)) === null) {
-                    await deps.snapshot.deleteSecondary(ref)
-                }
+                if ((await deps.index.secondaryRevOf(ref)) === null) orphans.push(ref)
             }
+            if (slice.allowance(orphans.length) < orphans.length) break
+            for (const ref of orphans) await deps.snapshot.deleteSecondary(ref)
+            slice.spend(orphans.length)
             await deps.owed.completeDisposal(did)
             completed += 1
         } catch {}

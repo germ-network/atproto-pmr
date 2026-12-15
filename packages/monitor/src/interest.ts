@@ -73,6 +73,9 @@ async function dispose(
     slice: DisposeSlice
 ): Promise<"done" | "more"> {
     if ((await drainDisposal(deps, did, slice, deps.disposeChunk)) === "more") return "more"
+    const tail = 1 + deps.secondaries.length
+    if (slice.allowance(tail) < tail) return "more"
+    slice.spend(tail)
     await deps.snapshot.deleteRecord(did)
     for (const r of deps.secondaries) {
         await deps.snapshot.deleteSecondary({ did, collection: r.collection, rkey: r.rkey })
