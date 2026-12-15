@@ -93,11 +93,65 @@ describe("first sighting", () => {
 })
 
 describe("live-first settle", () => {
-    it.todo("a first sighting owed behind a full batch of backfill is selected in the next settle batch")
-    it.todo("first sightings take at most three quarters of a batch and the rest goes in turn order")
-    it.todo("backlog in turn order fills slots first sightings leave unused")
-    it.todo("a first sighting deferred past now is not selected")
-    it.todo("with no first sightings, selection is in turn order as before")
+    const NOW = 1_000_000
+    const due = async (obj: MonitorIngest, limit: number) =>
+        (await obj.duePending(NOW, limit)).map((p) => p.did)
+    const backlog = async (obj: MonitorIngest, n: number, prefix = "b") => {
+        for (let i = 0; i < n; i++) await obj.owe(`did:plc:${prefix}${i}`, "")
+    }
+    const live = async (obj: MonitorIngest, n: number, prefix = "n") => {
+        for (let i = 0; i < n; i++) await obj.intake({ did: `did:plc:${prefix}${n - 1 - i}`, rev: "3m1" }, `${i}`)
+    }
+
+    it("a first sighting owed behind a full batch of backfill is selected in the next settle batch", async () => {
+        await inObj(everyoneStub("lf"), async (obj) => {
+            await backlog(obj, 8)
+            await live(obj, 1)
+            expect(await due(obj, 8)).toContain("did:plc:n0")
+        })
+    })
+
+    it("first sightings take at most three quarters of a batch and the rest goes in turn order", async () => {
+        await inObj(everyoneStub("lf"), async (obj) => {
+            await backlog(obj, 8)
+            await live(obj, 8)
+            const batch = await due(obj, 8)
+            expect(batch.filter((d) => d.startsWith("did:plc:n"))).toEqual(
+                [7, 6, 5, 4, 3, 2].map((i) => `did:plc:n${i}`)
+            )
+            expect(batch.filter((d) => d.startsWith("did:plc:b"))).toEqual(["did:plc:b0", "did:plc:b1"])
+        })
+    })
+
+    it("backlog in turn order fills slots first sightings leave unused", async () => {
+        await inObj(everyoneStub("lf"), async (obj) => {
+            await backlog(obj, 8)
+            await live(obj, 2)
+            const batch = await due(obj, 8)
+            expect(batch.filter((d) => d.startsWith("did:plc:b"))).toEqual(
+                [0, 1, 2, 3, 4, 5].map((i) => `did:plc:b${i}`)
+            )
+            expect(batch).toHaveLength(8)
+        })
+    })
+
+    it("a first sighting deferred past now is not selected", async () => {
+        await inObj(everyoneStub("lf"), async (obj) => {
+            await backlog(obj, 2)
+            await live(obj, 1)
+            sql(obj, "UPDATE pending SET not_before = ? WHERE did = 'did:plc:n0'", NOW + 1)
+            expect(await due(obj, 8)).toEqual(["did:plc:b0", "did:plc:b1"])
+            expect(await obj.duePending(NOW + 1, 8).then((r) => r.map((p) => p.did))).toContain("did:plc:n0")
+        })
+    })
+
+    it("with no first sightings, selection is in turn order as before", async () => {
+        await inObj(everyoneStub("lf"), async (obj) => {
+            await backlog(obj, 5)
+            expect(await due(obj, 3)).toEqual(["did:plc:b0", "did:plc:b1", "did:plc:b2"])
+            expect(await due(obj, 3)).toEqual(["did:plc:b3", "did:plc:b4", "did:plc:b0"])
+        })
+    })
 })
 
 describe("settle-batch mirror", () => {

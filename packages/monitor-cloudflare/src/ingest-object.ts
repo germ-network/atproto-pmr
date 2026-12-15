@@ -2212,14 +2212,26 @@ export class MonitorIngest
     async duePending(nowMs: number, limit: number): Promise<PendingFetch[]> {
         const bounded = Math.max(1, Math.min(MAX_SETTLE_BATCH, Math.floor(limit) || MAX_SETTLE_BATCH))
         return this.ctx.storage.transactionSync(() => {
-            const rows = this.db.sql
-                .exec<{ did: string; rev: string; attempts: number; not_before: number; quiet: number; owed_gen: number }>(
-                    "SELECT did, rev, attempts, not_before, quiet, owed_gen FROM pending " +
-                        "WHERE not_before <= ? ORDER BY selection_turn, did LIMIT ?",
+            type Row = { did: string; rev: string; attempts: number; not_before: number; quiet: number; owed_gen: number }
+            const select = "SELECT did, rev, attempts, not_before, quiet, owed_gen FROM pending WHERE not_before <= ?"
+            // First sightings go first but leave a quarter of the batch to
+            // turn order, so a flood of new users cannot starve the backlog.
+            const firsts = this.db.sql
+                .exec<Row>(
+                    `${select} AND first_sighting = 1 ORDER BY selection_turn, did LIMIT ?`,
                     nowMs,
-                    bounded
+                    bounded - Math.floor(bounded / 4)
                 )
                 .toArray()
+            const rest = this.db.sql
+                .exec<Row>(
+                    `${select} AND did NOT IN (SELECT value FROM json_each(?)) ORDER BY selection_turn, did LIMIT ?`,
+                    nowMs,
+                    JSON.stringify(firsts.map((r) => r.did)),
+                    bounded - firsts.length
+                )
+                .toArray()
+            const rows = [...firsts, ...rest]
             const result = rows.map((r) => ({
                 did: r.did,
                 rev: r.rev,
