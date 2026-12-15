@@ -437,6 +437,8 @@ export class MonitorIngest
     private draining: Promise<boolean> | null = null
     private storageQueue: Promise<void> = Promise.resolve()
     private alarmPass: Promise<void> | null = null
+    /** Owners whose first listing completed and who are not yet mirrored to D1; lost on eviction, which the next full mirror covers. */
+    private newlyServed = new Set<string>()
     private alarmReconcile: Promise<void> | null = null
     private alarmReconcileAgain = false
     /** The cursor this connection resumed from, until its first timed frame has been checked. */
@@ -3699,6 +3701,7 @@ export class MonitorIngest
                 progress.kind,
                 owns ? 1 : 0
             )
+            if (owns && progress.first === 1) this.newlyServed.add(did)
             if (owns && progress.first === 1 && this.registeredSync(did)) {
                 this.queueFolloweeListingsSync(did, done.nowMs)
             }
@@ -4019,7 +4022,7 @@ export class MonitorIngest
      * served flag: ownership by policy and a completed owner listing
      * (`listings.owner_listed_at`).
      */
-    private standingSql(): string {
+    private standingSql(only?: readonly string[]): string {
         const owns =
             this.interestPolicy() === "registered"
                 ? "COALESCE(i.registered, 0)"
@@ -4029,8 +4032,11 @@ export class MonitorIngest
             `CASE WHEN l.owner_listed_at IS NOT NULL AND ${owns} = 1 THEN 1 ELSE 0 END AS owner, ` +
             "COALESCE(h.state = 'held', 0) AS holder, " +
             "COALESCE(i.member, 0) AS member, COALESCE(i.registered, 0) AS registered " +
-            "FROM (SELECT did FROM interest UNION SELECT did FROM holder_state " +
-            "UNION SELECT did FROM graph_mirrored) c " +
+            "FROM (" +
+            ["interest", "holder_state", "graph_mirrored"]
+                .map((t) => `SELECT did FROM ${t}${only === undefined ? "" : ` WHERE did IN (SELECT value FROM json_each(?1))`}`)
+                .join(" UNION ") +
+            ") c " +
             "LEFT JOIN holder_state h ON h.did = c.did " +
             "LEFT JOIN interest i ON i.did = c.did " +
             "LEFT JOIN listings l ON l.did = c.did "
@@ -4042,16 +4048,18 @@ export class MonitorIngest
      * each call: the same order of rows as the refresh scan, once per alarm.
      */
     async dueMirror(limit: number, only?: readonly string[]): Promise<GraphMirrorTransition[]> {
+        if (only?.length === 0) return []
         const rows = this.db.sql
             .exec<MirrorSqlRow & PriorSqlRow>(
                 "SELECT s.*, m.did AS m_did, m.owner AS m_owner, m.holder AS m_holder, " +
                     "m.member AS m_member, m.registered AS m_registered FROM (" +
-                    this.standingSql() +
+                    this.standingSql(only) +
                     ") s LEFT JOIN graph_mirrored m ON m.did = s.did " +
-                    "WHERE COALESCE(m.inflight, 0) = 1 OR s.owner <> COALESCE(m.owner, 0) " +
+                    "WHERE (COALESCE(m.inflight, 0) = 1 OR s.owner <> COALESCE(m.owner, 0) " +
                     "OR s.holder <> COALESCE(m.holder, 0) " +
-                    "OR s.member <> COALESCE(m.member, 0) OR s.registered <> COALESCE(m.registered, 0) " +
-                    "ORDER BY s.did LIMIT ?",
+                    "OR s.member <> COALESCE(m.member, 0) OR s.registered <> COALESCE(m.registered, 0)) " +
+                    "ORDER BY s.did LIMIT ?2",
+                only === undefined ? null : JSON.stringify(only),
                 limit
             )
             .toArray()
@@ -4178,6 +4186,7 @@ export class MonitorIngest
                     }),
             ],
             ["listings", () => runListings(this.listingDeps(edges, budget), this.listingConfig())],
+            ["newly served mirror", () => this.mirrorNewlyServed(deps)],
             [
                 "edge flush",
                 () =>
@@ -4202,6 +4211,19 @@ export class MonitorIngest
                 console.error(`monitor: ${name} failed`, errorKind(err))
             }
         }
+    }
+
+    /** Serve the owners whose first listing just completed, within what the budget leaves after the listing reserve. */
+    private async mirrorNewlyServed(deps: GraphMirrorDeps & { budget: StatementBudget }): Promise<void> {
+        const snapshot = [...this.newlyServed]
+        const limit = Math.min(
+            snapshot.length,
+            Math.floor((deps.budget.remaining - this.listingReserve()) / MIRROR_STATEMENTS_PER_DID)
+        )
+        if (limit <= 0) return
+        const batch = snapshot.slice(0, limit)
+        for (const did of batch) this.newlyServed.delete(did)
+        await mirrorGraph(deps, limit, batch)
     }
 
     private listingReserve(): number {

@@ -58,7 +58,8 @@ export async function mirrorGraph(
     limit: number,
     only?: readonly string[]
 ): Promise<number> {
-    const transitions = await deps.index.dueMirror(limit)
+    if (only?.length === 0) return 0
+    const transitions = await deps.index.dueMirror(limit, only)
     if (transitions.length === 0) return 0
     const pruned = await deps.edges.mirror(transitions)
     await deps.index.markMirrored(

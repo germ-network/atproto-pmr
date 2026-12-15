@@ -7,12 +7,14 @@
  * stays truthful: an owner is never served before its first listing completes.
  */
 import { beforeEach, describe, expect, it } from "vitest"
-import { statementBudget } from "../src/follow-edge-store"
-import { d1FollowEdgeWriter } from "../src/follow-edge-store"
+import { mirrorGraph } from "@germ-network/atproto-pmr-monitor"
+import { d1FollowEdgeWriter, statementBudget } from "../src/follow-edge-store"
 import type { MonitorIngest } from "../src/ingest-object"
 import {
+    all,
     clearGraph,
     db,
+    followsOf,
     entriesOf,
     everyoneStub,
     inObj,
@@ -27,6 +29,16 @@ import {
 beforeEach(clearGraph)
 
 const NEW = "did:plc:newowner"
+const OTHER = "did:plc:otherowner"
+
+const mirrorDeps = (obj: MonitorIngest) => ({
+    index: obj,
+    listings: obj,
+    edges: d1FollowEdgeWriter(db, statementBudget(1000)),
+    nowMs: () => Date.now(),
+})
+const graphOwners = async () =>
+    (await all<{ did: string }>("SELECT did FROM graph_owners ORDER BY did")).map((r) => r.did)
 
 /** One pass over first owner listings only, as the maintenance alarm runs it. */
 const firstOwnerStep = (obj: MonitorIngest, repos = 2) =>
@@ -109,9 +121,60 @@ describe("first-owner pass", () => {
 })
 
 describe("newly served owners — mirror", () => {
-    it.todo("a targeted mirror sends only the named DIDs")
-    it.todo("an owner whose first listing completes in the maintenance listing step is served in the same alarm")
-    it.todo("a targeted mirror that fails in D1 is re-sent by the next full pass")
+    it("a targeted mirror sends only the named DIDs", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            await obj.register(OTHER)
+            stubNet(obj, { repos: { [NEW]: entriesOf(1), [OTHER]: entriesOf(1) } })
+            await step(obj)
+            expect(await mirrorGraph(mirrorDeps(obj), 50, [NEW])).toBe(1)
+            expect(await graphOwners()).toEqual([NEW])
+            expect((await obj.dueMirror(50)).map((t) => t.now.did)).toEqual([OTHER])
+        })
+    })
+
+    it("an owner whose first listing completes in the maintenance listing step is served in the same alarm", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
+            const dueMirror = obj.dueMirror.bind(obj)
+            let registered = false
+            obj.dueMirror = async (limit, only) => {
+                const due = await dueMirror(limit, only)
+                if (!registered && only === undefined) {
+                    registered = true
+                    await obj.register(NEW)
+                }
+                return due
+            }
+            await priv(obj).runGraphSteps()
+            expect(registered).toBe(true)
+            expect(await graphOwners()).toEqual([NEW])
+            expect((await followsOf(NEW)).length).toBe(2)
+        })
+    })
+
+    it("a targeted mirror that fails in D1 is re-sent by the next full pass", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(1) } })
+            await step(obj)
+            const failing = {
+                ...mirrorDeps(obj),
+                edges: {
+                    mirror: async () => {
+                        throw new Error("D1 unavailable")
+                    },
+                } as unknown as ReturnType<typeof mirrorDeps>["edges"],
+            }
+            await expect(mirrorGraph(failing, 50, [NEW])).rejects.toThrow("D1 unavailable")
+            expect(await graphOwners()).toEqual([])
+            expect(await mirrorGraph(mirrorDeps(obj), 50)).toBe(1)
+            expect(await graphOwners()).toEqual([NEW])
+        })
+    })
 })
 
 describe("first-owner pass — maintenance", () => {
