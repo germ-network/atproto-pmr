@@ -1,5 +1,15 @@
 # @germ-network/atproto-pmr-core
 
+## 0.12.0
+
+### Patch Changes
+
+- [#123](https://github.com/germ-network/atproto-pmr/pull/123) [`78b9c29`](https://github.com/germ-network/atproto-pmr/commit/78b9c294599bbae4bf237a9576e970da0ee48546) Thanks [@germ-mark](https://github.com/germ-mark)! - A DID with a huge graph can no longer stall the monitor's maintenance alarm. A leave now disposes of its secondaries a chunk at a time, deleting each chunk's snapshots before its index rows, so a cancelled alarm resumes where it stopped; a repo found gone owes its disposal in a durable `owed_disposals` row that the alarm drains, and storing a declaration or secondary for the DID cancels it. All dispose work in an alarm shares one `DisposeSlice`, tuned by `DISPOSE_SLICE_MS` (default 5000), `DISPOSE_MAX_REFS` (default 200) and `DISPOSE_CHUNK` (default 25); joins and settles keep running while a large leave drains. `ingestStatus()` gains `maintenance` (last completed pass, queued transitions and owed disposals with their oldest ages), and an overdue pass is logged.
+
+  Breaking for direct callers: `applyInterestTransitions` takes a `DisposeSlice`; `InterestDeps.index` is now `DisposalIndex`; `IngestDeps.secondaries` is `Pick<OwedDisposalIndex, "oweDisposal">`; `SecondaryIndex.forgetSecondaries` is removed.
+
+- [#125](https://github.com/germ-network/atproto-pmr/pull/125) [`dca60ab`](https://github.com/germ-network/atproto-pmr/commit/dca60ab650ff3e3ac16ad3b49edc8b12fe4396f9) Thanks [@germ-mark](https://github.com/germ-mark)! - A new owner's follow graph is now served from D1 within seconds instead of after the next one or two maintenance alarms. The moment a DID first owns a graph (its declaration settling under `everyone`, its registration under `registered`) a prompt wake lists it on slots of its own and mirrors it to D1 in the same pass, chaining further passes while each serves a new owner or leaves a first listing draining or just switched to paged listing (a paged fetch deeper than its collection's cap stops the chain and is left to maintenance), listing registered owners first and newest first; every maintenance alarm also runs that first-owner pass before the graph mirror, and an owner whose first listing completes in the shared listing step is mirrored right after it. `dueListings`, `inProgressCounts` and `FollowBackfillConfig` gain `firstOwnerOnly`, and `GraphMirrorIndex.dueMirror` / `mirrorGraph` gain an optional `only` list of DIDs. A DID that regains ownership within ten minutes of losing it (a toggling declaration) gets no prompt wake and is listed by the shared pass only. An owner is still served only after its first owner listing completes.
+
 ## 0.11.0
 
 ### Minor Changes
