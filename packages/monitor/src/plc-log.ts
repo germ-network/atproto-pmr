@@ -53,6 +53,7 @@ export async function drainPlcLogs(
     const owed = await deps.index.owedPlcLogs(deps.nowMs() - PLC_LOG_RETRY_MS, limit)
     let stored = 0
     for (const did of owed) {
+        if (slice && slice.allowance(1) === 0) break
         const fetchedAtMs = deps.nowMs()
         try {
             const entries = parsePlcAuditLog(did, await deps.fetchAuditLog(did))
@@ -64,6 +65,7 @@ export async function drainPlcLogs(
             console.warn("plc log: fetch failed", errorKind(error))
             await deps.index.markPlcLogAttempted(did, fetchedAtMs)
         }
+        slice?.spend(1)
     }
     return stored
 }

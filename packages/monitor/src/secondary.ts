@@ -228,6 +228,7 @@ export async function settleSecondaryDue(
     const due = await deps.index.dueSecondaries(now, limit, lane)
     let settled = 0
     for (const owed of due) {
+        if (slice && slice.allowance(1) === 0) break
         try {
             if ((await settleSecondary(deps, owed)) === "stored") settled += 1
         } catch (err) {
@@ -240,6 +241,7 @@ export async function settleSecondaryDue(
                 })
             } catch {}
         }
+        slice?.spend(1)
     }
     return settled
 }

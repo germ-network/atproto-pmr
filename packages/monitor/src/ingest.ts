@@ -871,6 +871,7 @@ export async function settleDue(
     onSelected?.(due)
     let settled = 0
     for (const p of due) {
+        if (slice && slice.allowance(1) === 0) break
         // Legacy adapters may omit owedGen. Capture their fallback before
         // awaiting the PDS so a newer obligation cannot be deferred for this
         // failed attempt.
@@ -904,6 +905,7 @@ export async function settleDue(
                 console.error("monitor: settle defer failed", errorKind(deferErr))
             }
         }
+        slice?.spend(1)
     }
     return settled
 }

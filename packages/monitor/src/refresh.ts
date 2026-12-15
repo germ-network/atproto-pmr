@@ -161,7 +161,10 @@ export async function refreshDue(
         deleted: 0,
         failed: 0,
     }
+    let visited = 0
     for (const did of dids) {
+        if (opts.slice && opts.slice.allowance(1) === 0) break
+        visited += 1
         let outcome: RefreshOutcome
         try {
             outcome = await refreshOne(deps, did, opts.nowMs)
@@ -171,8 +174,9 @@ export async function refreshDue(
             await deps.refreshIndex.markAttempted(did, opts.nowMs).catch(() => {})
         }
         outcomes[outcome] += 1
+        opts.slice?.spend(1)
     }
-    return { checked: dids.length, outcomes }
+    return { checked: visited, outcomes }
 }
 
 /** A terminal answer that is about the repo or the DID, not about one record. */
