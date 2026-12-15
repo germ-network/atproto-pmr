@@ -213,7 +213,6 @@ function harness(opts: {
                 return "disposed"
             },
             secondaryRevOf: async (ref) => profileRows.get(ref.did)?.rev ?? null,
-            forgetSecondaries: async () => {},
         },
         interest: ingest.interest,
         snapshot: {

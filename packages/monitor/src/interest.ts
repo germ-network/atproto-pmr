@@ -6,7 +6,7 @@
  * since nothing will keep that current any more.
  */
 import type { WatchedRecord } from "@germ-network/atproto-pmr-core"
-import type { DisposeSlice } from "./dispose"
+import { drainDisposal, type DisposeSlice } from "./dispose"
 import type { IngestDeps } from "./ingest"
 import type {
     DidDocumentSink,
@@ -72,5 +72,15 @@ async function dispose(
     did: string,
     slice: DisposeSlice
 ): Promise<"done" | "more"> {
-    throw new Error("unimplemented")
+    if ((await drainDisposal(deps, did, slice, deps.disposeChunk)) === "more") return "more"
+    await deps.snapshot.deleteRecord(did)
+    for (const r of deps.secondaries) {
+        await deps.snapshot.deleteSecondary({ did, collection: r.collection, rkey: r.rkey })
+    }
+    await deps.didDocuments?.markDidDocumentStale(did, deps.nowMs())
+    await deps.interest.forgetLeft(did)
+    try {
+        await deps.onSettled?.(did, null)
+    } catch {}
+    return "done"
 }

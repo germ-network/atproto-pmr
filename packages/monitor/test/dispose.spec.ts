@@ -1,28 +1,287 @@
-import { describe, it } from "vitest"
+import { describe, expect, it } from "vitest"
+import {
+    DisposeSlice,
+    drainDisposal,
+    drainOwedDisposals,
+    type OwedDisposalDeps,
+} from "../src/dispose"
+import { applyInterestTransitions, type InterestDeps } from "../src/interest"
+import type { IndexedRecord } from "../src/storage"
+
+const DID = "did:plc:big"
+
+const row = (did: string, rkey: string, collection = "app.bsky.graph.block"): IndexedRecord => ({
+    did,
+    collection,
+    rkey,
+    rev: "r1",
+    cid: "c",
+    verifiedWith: "k",
+})
+
+const slice = (maxRefs: number, deadlineMs = Number.POSITIVE_INFINITY, now = () => 0) =>
+    new DisposeSlice(deadlineMs, maxRefs, now)
+
+/** An in-memory index and snapshot store; `calls` records the order of effects. */
+function world(opts: { failRkeys?: Set<string> } = {}) {
+    const rows: IndexedRecord[] = []
+    const calls: string[] = []
+    const snapshots = new Set<string>()
+    const owed = new Map<string, number>()
+    const failing = opts.failRkeys ?? new Set<string>()
+    const index = {
+        disposalPage: async (did: string, limit: number) =>
+            rows
+                .filter(
+                    (r) => r.did === did && !(r.collection === "decl" && r.rkey === "self")
+                )
+                .sort((a, b) => a.rkey.localeCompare(b.rkey))
+                .slice(0, limit),
+        forgetRecords: async (gone: readonly IndexedRecord[]) => {
+            for (const g of gone) {
+                calls.push(`forget:${g.rkey}`)
+                const i = rows.findIndex(
+                    (r) => r.did === g.did && r.collection === g.collection && r.rkey === g.rkey
+                )
+                if (i >= 0) rows.splice(i, 1)
+            }
+        },
+        secondaryRevOf: async (ref: { did: string; collection: string; rkey: string }) =>
+            rows.find(
+                (r) => r.did === ref.did && r.collection === ref.collection && r.rkey === ref.rkey
+            )?.rev ?? null,
+    }
+    const snapshot = {
+        deleteSecondary: async (ref: { rkey: string }) => {
+            if (failing.has(ref.rkey)) throw new Error("kv down")
+            calls.push(`delete:${ref.rkey}`)
+            snapshots.delete(ref.rkey)
+        },
+        deleteRecord: async (did: string) => void calls.push(`deleteRecord:${did}`),
+    }
+    const owedIndex = {
+        oweDisposal: async (did: string, at: number) => void owed.set(did, at),
+        owedDisposals: async (limit: number) =>
+            [...owed].slice(0, limit).map(([did, owedAtMs]) => ({ did, owedAtMs })),
+        completeDisposal: async (did: string) => void owed.delete(did),
+    }
+    const add = (did: string, n: number, prefix = "k") => {
+        for (let i = 0; i < n; i++) {
+            const rkey = `${prefix}${String(i).padStart(4, "0")}`
+            rows.push(row(did, rkey))
+            snapshots.add(rkey)
+        }
+    }
+    return { rows, calls, snapshots, owed, index, snapshot, owedIndex, add }
+}
 
 describe("DisposeSlice", () => {
-    it.todo("grants a full chunk until a record is spent, whatever the deadline or cap")
-    it.todo("grants nothing once records are spent and the deadline has passed or the cap is reached")
-    it.todo("trims a chunk to the cap left and never grants a negative count")
+    it("grants a full chunk until a record is spent, whatever the deadline or cap", () => {
+        const s = slice(1, 0, () => 99)
+        expect(s.allowance(25)).toBe(25)
+        expect(s.allowance(25)).toBe(25)
+        s.spend(0)
+        expect(s.allowance(25)).toBe(25)
+    })
+
+    it("grants nothing once records are spent and the deadline has passed or the cap is reached", () => {
+        let now = 0
+        const s = slice(100, 10, () => now)
+        s.spend(1)
+        expect(s.allowance(25)).toBe(25)
+        now = 10
+        expect(s.allowance(25)).toBe(0)
+        const capped = slice(5)
+        capped.spend(5)
+        expect(capped.allowance(25)).toBe(0)
+    })
+
+    it("trims a chunk to the cap left and never grants a negative count", () => {
+        const s = slice(10)
+        s.spend(7)
+        expect(s.allowance(25)).toBe(3)
+        s.spend(8)
+        expect(s.allowance(25)).toBe(0)
+    })
 })
 
 describe("drainDisposal", () => {
-    it.todo("deletes each chunk's snapshots before dropping its rows")
-    it.todo("stops once the slice is spent, keeping every finished chunk's progress")
-    it.todo("resumes on the next call where the last one stopped and reports done when no rows remain")
-    it.todo("keeps the row of a failed snapshot delete and reports more")
-    it.todo("never touches the declaration's row")
-    it.todo("a DID with no rows spends none of the slice")
+    it("deletes each chunk's snapshots before dropping its rows", async () => {
+        const w = world()
+        w.add(DID, 4)
+        expect(await drainDisposal(w, DID, slice(100), 2)).toBe("done")
+        expect(w.calls).toEqual([
+            "delete:k0000",
+            "delete:k0001",
+            "forget:k0000",
+            "forget:k0001",
+            "delete:k0002",
+            "delete:k0003",
+            "forget:k0002",
+            "forget:k0003",
+        ])
+    })
+
+    it("stops once the slice is spent, keeping every finished chunk's progress", async () => {
+        const w = world()
+        w.add(DID, 10)
+        expect(await drainDisposal(w, DID, slice(4), 2)).toBe("more")
+        expect(w.rows.map((r) => r.rkey)).toEqual(
+            ["k0004", "k0005", "k0006", "k0007", "k0008", "k0009"]
+        )
+        expect(w.snapshots.size).toBe(6)
+    })
+
+    it("resumes on the next call where the last one stopped and reports done when no rows remain", async () => {
+        const w = world()
+        w.add(DID, 5)
+        expect(await drainDisposal(w, DID, slice(2), 2)).toBe("more")
+        expect(await drainDisposal(w, DID, slice(2), 2)).toBe("more")
+        expect(await drainDisposal(w, DID, slice(2), 2)).toBe("done")
+        expect(w.rows).toEqual([])
+        expect(w.snapshots.size).toBe(0)
+        const deletes = w.calls.filter((c) => c.startsWith("delete:"))
+        expect(new Set(deletes).size).toBe(5)
+        expect(deletes.length).toBe(5)
+    })
+
+    it("keeps the row of a failed snapshot delete and reports more", async () => {
+        const w = world({ failRkeys: new Set(["k0001"]) })
+        w.add(DID, 3)
+        const s = slice(100)
+        expect(await drainDisposal(w, DID, s, 3)).toBe("more")
+        expect(w.rows.map((r) => r.rkey)).toEqual(["k0001"])
+        expect(s.allowance(100)).toBe(98)
+    })
+
+    it("never touches the declaration's row", async () => {
+        const w = world()
+        w.rows.push(row(DID, "self", "decl"))
+        w.add(DID, 2)
+        expect(await drainDisposal(w, DID, slice(100), 5)).toBe("done")
+        expect(w.rows.map((r) => `${r.collection}/${r.rkey}`)).toEqual(["decl/self"])
+    })
+
+    it("a DID with no rows spends none of the slice", async () => {
+        const w = world()
+        const s = slice(1)
+        expect(await drainDisposal(w, DID, s, 5)).toBe("done")
+        expect(s.allowance(5)).toBe(5)
+    })
 })
 
 describe("drainOwedDisposals", () => {
-    it.todo("a DID with many more records than one slice drains across calls and completes only when its rows are gone")
-    it.todo("deletes a configured singleton's snapshot only when it has no indexed row")
-    it.todo("stops starting DIDs once the slice is spent")
+    const deps = (w: ReturnType<typeof world>, singletons: string[] = []): OwedDisposalDeps => ({
+        index: w.index,
+        owed: w.owedIndex,
+        snapshot: w.snapshot,
+        secondaries: singletons.map((rkey) => ({ collection: "single", rkey })) as never,
+    })
+
+    it("a DID with many more records than one slice drains across calls and completes only when its rows are gone", async () => {
+        const w = world()
+        w.add(DID, 9)
+        w.owed.set(DID, 1)
+        const d = deps(w)
+        expect(await drainOwedDisposals(d, slice(4), 10, 2)).toBe(0)
+        expect(w.owed.has(DID)).toBe(true)
+        expect(await drainOwedDisposals(d, slice(4), 10, 2)).toBe(0)
+        expect(w.rows.length).toBe(1)
+        expect(w.owed.has(DID)).toBe(true)
+        expect(await drainOwedDisposals(d, slice(4), 10, 2)).toBe(1)
+        expect(w.rows).toEqual([])
+        expect(w.owed.has(DID)).toBe(false)
+    })
+
+    it("deletes a configured singleton's snapshot only when it has no indexed row", async () => {
+        const w = world()
+        w.owed.set(DID, 1)
+        const d = deps(w)
+        d.secondaries = [
+            { collection: "single", rkey: "restored" },
+            { collection: "single", rkey: "orphan" },
+        ] as never
+        // A store landing after the drain emptied the DID's rows.
+        w.index.secondaryRevOf = async (ref) => (ref.rkey === "restored" ? "r2" : null)
+        expect(await drainOwedDisposals(d, slice(100), 10, 5)).toBe(1)
+        expect(w.calls).toEqual(["delete:orphan"])
+    })
+
+    it("stops starting DIDs once the slice is spent", async () => {
+        const w = world()
+        w.add("did:plc:a", 3)
+        w.add("did:plc:b", 3, "b")
+        w.owed.set("did:plc:a", 1)
+        w.owed.set("did:plc:b", 2)
+        expect(await drainOwedDisposals(deps(w), slice(3), 10, 3)).toBe(0)
+        expect(w.rows.filter((r) => r.did === "did:plc:a")).toEqual([])
+        expect(w.rows.filter((r) => r.did === "did:plc:b")).toHaveLength(3)
+        expect(w.owed.has("did:plc:a")).toBe(true)
+    })
 })
 
 describe("applyInterestTransitions under a dispose slice", () => {
-    it.todo("a leave larger than the slice stays queued across ticks, then forgets the DID and raises onSettled(null) once")
-    it.todo("joins queued behind an unfinished leave still apply in the same tick")
-    it.todo("a leave whose epoch moved between ticks is dropped without forgetting the DID")
+    function interestWorld(transitions: { did: string; change: "join" | "leave"; epoch: number }[]) {
+        const w = world()
+        const queue = [...transitions]
+        const events: string[] = []
+        let epoch = new Map(transitions.map((t) => [t.did, t.epoch]))
+        const deps: InterestDeps = {
+            interest: {
+                dueTransitions: async (limit: number) => queue.slice(0, limit),
+                interestEpoch: async (did: string) => epoch.get(did) ?? 0,
+                oweJoin: async (did: string) => void events.push(`join:${did}`),
+                clearTransition: async (did: string, e: number) => {
+                    const i = queue.findIndex((t) => t.did === did && t.epoch === e)
+                    if (i >= 0) queue.splice(i, 1)
+                    events.push(`clear:${did}`)
+                },
+                forgetLeft: async (did: string) => void events.push(`forget:${did}`),
+            } as never,
+            index: w.index,
+            snapshot: w.snapshot,
+            secondaries: [],
+            disposeChunk: 2,
+            nowMs: () => 0,
+            onSettled: async (did, settled) => void events.push(`settled:${did}:${settled}`),
+        }
+        return { w, deps, queue, events, setEpoch: (did: string, e: number) => epoch.set(did, e) }
+    }
+
+    it("a leave larger than the slice stays queued across ticks, then forgets the DID and raises onSettled(null) once", async () => {
+        const t = interestWorld([{ did: DID, change: "leave", epoch: 1 }])
+        t.w.add(DID, 5)
+        expect(await applyInterestTransitions(t.deps, 10, slice(2))).toBe(0)
+        expect(await applyInterestTransitions(t.deps, 10, slice(2))).toBe(0)
+        expect(t.queue).toHaveLength(1)
+        expect(t.events).toEqual([])
+        expect(await applyInterestTransitions(t.deps, 10, slice(2))).toBe(1)
+        expect(t.queue).toHaveLength(0)
+        expect(t.events).toEqual([`forget:${DID}`, `settled:${DID}:null`, `clear:${DID}`])
+        expect(t.w.calls).toContain(`deleteRecord:${DID}`)
+    })
+
+    it("joins queued behind an unfinished leave still apply in the same tick", async () => {
+        const t = interestWorld([
+            { did: DID, change: "leave", epoch: 1 },
+            { did: "did:plc:j", change: "join", epoch: 1 },
+            { did: "did:plc:l2", change: "leave", epoch: 1 },
+        ])
+        t.w.add(DID, 5)
+        t.w.add("did:plc:l2", 1, "z")
+        expect(await applyInterestTransitions(t.deps, 10, slice(2))).toBe(1)
+        expect(t.events).toEqual(["join:did:plc:j", "clear:did:plc:j"])
+        expect(t.queue.map((q) => q.did)).toEqual([DID, "did:plc:l2"])
+        expect(t.w.rows.some((r) => r.did === "did:plc:l2")).toBe(true)
+    })
+
+    it("a leave whose epoch moved between ticks is dropped without forgetting the DID", async () => {
+        const t = interestWorld([{ did: DID, change: "leave", epoch: 1 }])
+        t.w.add(DID, 5)
+        await applyInterestTransitions(t.deps, 10, slice(2))
+        t.setEpoch(DID, 2)
+        await applyInterestTransitions(t.deps, 10, slice(2))
+        expect(t.queue).toHaveLength(0)
+        expect(t.events).toEqual([`clear:${DID}`])
+    })
 })

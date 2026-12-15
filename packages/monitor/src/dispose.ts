@@ -45,12 +45,14 @@ export class DisposeSlice {
      * whatever the cap leaves.
      */
     allowance(want: number): number {
-        throw new Error("unimplemented")
+        if (this.spent === 0) return want
+        if (this.nowMs() >= this.deadlineMs) return 0
+        return Math.max(0, Math.min(want, this.maxRefs - this.spent))
     }
 
     /** Records a chunk actually deleted. */
     spend(refs: number): void {
-        throw new Error("unimplemented")
+        this.spent += refs
     }
 }
 
@@ -70,7 +72,21 @@ export async function drainDisposal(
     slice: DisposeSlice,
     chunk: number = DISPOSE_CHUNK
 ): Promise<"done" | "more"> {
-    throw new Error("unimplemented")
+    for (;;) {
+        const n = slice.allowance(chunk)
+        if (n <= 0) return "more"
+        const page = await deps.index.disposalPage(did, n)
+        if (page.length === 0) return "done"
+        const results = await Promise.allSettled(
+            page.map((r) =>
+                deps.snapshot.deleteSecondary({ did, collection: r.collection, rkey: r.rkey })
+            )
+        )
+        const deleted = page.filter((_, i) => results[i]?.status === "fulfilled")
+        await deps.index.forgetRecords(deleted)
+        slice.spend(deleted.length)
+        if (deleted.length < page.length) return "more"
+    }
 }
 
 export interface OwedDisposalDeps extends DisposeDeps {
@@ -91,5 +107,22 @@ export async function drainOwedDisposals(
     limit: number,
     chunk: number = DISPOSE_CHUNK
 ): Promise<number> {
-    throw new Error("unimplemented")
+    let completed = 0
+    for (const { did } of await deps.owed.owedDisposals(limit)) {
+        try {
+            if ((await drainDisposal(deps, did, slice, chunk)) === "more") {
+                if (slice.allowance(chunk) <= 0) break
+                continue
+            }
+            for (const r of deps.secondaries) {
+                const ref = { did, collection: r.collection, rkey: r.rkey }
+                if ((await deps.index.secondaryRevOf(ref)) === null) {
+                    await deps.snapshot.deleteSecondary(ref)
+                }
+            }
+            await deps.owed.completeDisposal(did)
+            completed += 1
+        } catch {}
+    }
+    return completed
 }

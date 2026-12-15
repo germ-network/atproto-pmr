@@ -10,6 +10,7 @@ import { RecordNotFoundError } from "@germ-network/atproto-pmr-core"
 import {
     DisposeSlice,
     applyInterestTransitions,
+    drainOwedDisposals,
     intakeSecondary,
     intakePlcEvent,
     refreshDue,
@@ -604,6 +605,17 @@ const applyTransitions = (obj: MonitorIngest) =>
         64,
         unbounded()
     )
+const drainOwed = (obj: MonitorIngest) =>
+    drainOwedDisposals(
+        {
+            index: obj,
+            owed: obj,
+            snapshot: kvSnapshotStore(testEnv),
+            secondaries: monitorCollections(obj.env),
+        },
+        unbounded(),
+        64
+    )
 const unbounded = () => new DisposeSlice(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, () => Date.now())
 const settleOwed = (obj: MonitorIngest) => settleDue((obj as unknown as Internals).deps(), 32)
 const rows = <R extends Record<string, unknown>>(
@@ -792,6 +804,7 @@ describe("joining and leaving interest", () => {
                     throw new RecordNotFoundError("gone", false, reason)
                 })
                 await settle(o.deps(), did)
+                await drainOwed(obj)
                 const profile = await readSecondary(testEnv, {
                     did,
                     collection: PROFILE,
@@ -875,6 +888,7 @@ describe("joining and leaving interest", () => {
             const [owed] = await obj.duePending(Date.now(), 10)
             expect(owed).toMatchObject({ did, quiet: true })
             await settleOwed(obj)
+            await drainOwed(obj)
             expect(await readSecondary(testEnv, { did, collection: PROFILE, rkey: "self" })).toBeNull()
             expect((await obj.recordsOf(did)).filter((r) => r.collection === PROFILE)).toEqual([])
         })
