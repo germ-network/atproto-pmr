@@ -706,6 +706,16 @@ export class MonitorIngest
             ) {
                 this.db.sql.exec("ALTER TABLE pending ADD COLUMN selection_turn INTEGER NOT NULL DEFAULT 0")
             }
+            if (
+                this.db.sql
+                    .exec("SELECT 1 FROM pragma_table_info('pending') WHERE name = 'first_sighting'")
+                    .toArray().length === 0
+            ) {
+                this.db.sql.exec("ALTER TABLE pending ADD COLUMN first_sighting INTEGER NOT NULL DEFAULT 0")
+            }
+            this.db.sql.exec(
+                "CREATE INDEX IF NOT EXISTS pending_first_sighting ON pending (selection_turn, did) WHERE first_sighting = 1"
+            )
             this.db.sql.exec("CREATE INDEX IF NOT EXISTS pending_by_turn ON pending (selection_turn, did, not_before)")
             this.db.sql.exec("CREATE INDEX IF NOT EXISTS pending_by_not_before ON pending (not_before, selection_turn, did)")
             // Explicitly assigned turns are the fairness path for current
@@ -1307,17 +1317,21 @@ export class MonitorIngest
                 return { outcome: "duplicate" }
             }
             // A new event is news about the DID: it ends any retry backoff.
+            // No held rev means a declaration seen live for a DID never
+            // settled here; it settles ahead of backlog and is never unmarked.
             this.db.sql.exec(
-                "INSERT INTO pending (did, rev, attempts, not_before, owed_gen, owed_since_us, owed_at, selection_turn) " +
-                    "VALUES (?, ?, 0, 0, ?, ?, ?, ?) " +
+                "INSERT INTO pending (did, rev, attempts, not_before, owed_gen, owed_since_us, owed_at, selection_turn, first_sighting) " +
+                    "VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?) " +
                     "ON CONFLICT(did) DO UPDATE SET rev = excluded.rev, quiet = 0, " +
-                    `attempts = 0, not_before = 0, owed_gen = excluded.owed_gen, ${KEEP_EARLIER_STAMP}`,
+                    "attempts = 0, not_before = 0, owed_gen = excluded.owed_gen, " +
+                    `first_sighting = MAX(pending.first_sighting, excluded.first_sighting), ${KEEP_EARLIER_STAMP}`,
                 event.did,
                 event.rev,
                 this.nextOweGen(),
                 streamTimeUs(cursor),
                 Date.now(),
-                this.nextSelectionTurnSync()
+                this.nextSelectionTurnSync(),
+                known ? 0 : 1
             )
             this.requestPromptSync(Date.now())
             this.db.sql.exec(
