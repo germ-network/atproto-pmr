@@ -11,6 +11,7 @@ import { mirrorGraph } from "@germ-network/atproto-pmr-monitor"
 import { d1FollowEdgeWriter, statementBudget } from "../src/follow-edge-store"
 import type { MonitorIngest } from "../src/ingest-object"
 import {
+    alarm,
     all,
     clearGraph,
     db,
@@ -178,8 +179,39 @@ describe("newly served owners — mirror", () => {
 })
 
 describe("first-owner pass — maintenance", () => {
-    it.todo("a new owner behind a full backlog is listed and served in the next maintenance alarm")
-    it.todo("maintenance runs the first-owner pass before the graph mirror")
+    it("a new owner behind a full backlog is listed and served in the next maintenance alarm", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            for (let i = 0; i < 300; i++) seedMember(obj, `did:plc:m${i}`, i + 1)
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(3) } })
+        })
+        await alarm(s)
+        await inObj(s, async (obj) => {
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+        })
+        expect(await graphOwners()).toEqual([NEW])
+        expect((await followsOf(NEW)).length).toBe(3)
+    })
+
+    it("maintenance runs the first-owner pass before the graph mirror", async () => {
+        const s = registeredStub("fr")
+        const seen: string[] = []
+        await inObj(s, async (obj) => {
+            const dueListings = obj.dueListings.bind(obj)
+            obj.dueListings = (now, limit, firstOwnerOnly) => {
+                seen.push(firstOwnerOnly === true ? "first-owner" : "shared")
+                return dueListings(now, limit, firstOwnerOnly)
+            }
+            const dueMirror = obj.dueMirror.bind(obj)
+            obj.dueMirror = (limit, only) => {
+                seen.push("mirror")
+                return dueMirror(limit, only)
+            }
+        })
+        await alarm(s)
+        expect(seen.slice(0, 3)).toEqual(["first-owner", "mirror", "shared"])
+    })
 })
 
 describe("first-owner pass — prompt wake", () => {

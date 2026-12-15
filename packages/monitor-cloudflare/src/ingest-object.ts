@@ -4164,6 +4164,14 @@ export class MonitorIngest
         const reserve = this.listingReserve()
         for (const [name, step] of [
             [
+                "first-owner listings",
+                () =>
+                    runListings(
+                        this.listingDeps(edges, budget),
+                        this.firstOwnerListingConfig(FIRST_LISTING_REPOS_MAINTENANCE)
+                    ),
+            ],
+            [
                 "graph mirror",
                 () =>
                     mirrorGraph(
