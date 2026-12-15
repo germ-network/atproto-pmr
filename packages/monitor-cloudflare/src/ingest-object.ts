@@ -4535,7 +4535,8 @@ export class MonitorIngest
     /**
      * List and serve the owner a flip just made, if one is waiting. The key is
      * cleared before the run, so a flip during it keeps its own wake; an owner
-     * served here, or one still draining or just switched to pages, asks for another pass; it ends at the first pass that does neither.
+     * served here, or one still draining or just switched to pages, asks for
+     * another pass; it ends at the first pass that does neither.
      */
     private async listFirstOwnersPrompt(): Promise<void> {
         if (this.firstListingAt() === 0) return

@@ -8,6 +8,7 @@
  */
 import { runDurableObjectAlarm } from "cloudflare:test"
 import { beforeEach, describe, expect, it } from "vitest"
+import { RepoCollectionError } from "@germ-network/atproto-pmr-core"
 import { mirrorGraph } from "@germ-network/atproto-pmr-monitor"
 import { d1FollowEdgeWriter, statementBudget } from "../src/follow-edge-store"
 import type { MonitorIngest } from "../src/ingest-object"
@@ -134,6 +135,28 @@ describe("first-owner pass", () => {
         })
     })
 
+    it("a first owner whose listing is draining is resumed ahead of newer registered ones", async () => {
+        const s = everyoneStub("fr")
+        await inObj(s, async (obj) => {
+            sql(obj, "INSERT INTO holder_state (did, state) VALUES (?, 'held')", "did:plc:draining")
+            sql(obj, "INSERT INTO interest (did, member) VALUES (?, 1)", "did:plc:draining")
+            sql(
+                obj,
+                "INSERT INTO listings (did, progress_kind, progress_gen, progress_phase, progress_collection, progress_began_at) " +
+                    "VALUES (?, 'owner-repo', 7, 'drain', 'follow', 1)",
+                "did:plc:draining"
+            )
+            sql(obj, "INSERT INTO listing_requeue (did, queued_at) VALUES (?, 1)", "did:plc:draining")
+            sql(obj, "INSERT INTO holder_state (did, state) VALUES (?, 'held')", "did:plc:fresh")
+            sql(obj, "INSERT INTO interest (did, member, registered) VALUES (?, 1, 1)", "did:plc:fresh")
+            sql(obj, "INSERT INTO listing_requeue (did, queued_at) VALUES (?, 9)", "did:plc:fresh")
+            expect((await obj.dueListings(Date.now(), 10, true)).map((l) => l.did)).toEqual([
+                "did:plc:draining",
+                "did:plc:fresh",
+            ])
+        })
+    })
+
     it("among first owners a newer one is listed ahead of an older one", async () => {
         const s = registeredStub("fr")
         await inObj(s, async (obj) => {
@@ -198,6 +221,15 @@ describe("newly served owners — mirror", () => {
             expect(registered).toBe(true)
             expect(await graphOwners()).toEqual([NEW])
             expect((await followsOf(NEW)).length).toBe(2)
+        })
+    })
+
+    it("a targeted mirror restricted to no DIDs finds nothing due", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            expect((await obj.dueMirror(10)).length).toBe(1)
+            expect(await obj.dueMirror(10, [])).toEqual([])
         })
     })
 
@@ -453,6 +485,32 @@ describe("first-owner pass — prompt wake", () => {
         })
         expect(await graphOwners()).toEqual([NEW])
         expect((await followsOf(NEW)).length).toBe(6000)
+    })
+
+    it("a prompt pass that switches an owner to paged listing requests another", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: new RepoCollectionError("byte-cap-exceeded", "big") }, lists: { [NEW]: entriesOf(3) } })
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.paged).toBe(1)
+            expect(firstListingAt(obj)).toBeDefined()
+        })
+    })
+
+    it("a prompt pass that runs out of statements mid-drain requests none", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(6000) } })
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.progress_kind).toBeTruthy()
+            expect(firstListingAt(obj)).toBeDefined()
+            setEnv(obj, { FOLLOW_LISTING_STATEMENT_RESERVE: "2" })
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.progress_kind).toBeTruthy()
+            expect(firstListingAt(obj)).toBeUndefined()
+        })
     })
 
     it("a prompt pass that serves no one requests none", async () => {

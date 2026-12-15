@@ -583,7 +583,7 @@ function progressOf(
  * `listRecords` listings while `config.pagesPerAlarm` pages and the reserve
  * last. A queued listing begins only below its kind's in-progress cap. The
  * reserve is shared fairly: each draining listing first gets at most
- * reserve / count, then the remainder goes oldest first, so a large drain
+ * reserve / count, then the remainder goes in `dueListings` order, so a large drain
  * cannot keep a new owner listing from beginning. The kind is decided per
  * DID from its standing now; a DID out of interest is dropped. Returns how
  * each ended.
