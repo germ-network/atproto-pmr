@@ -6,20 +6,23 @@
  * since nothing will keep that current any more.
  */
 import type { WatchedRecord } from "@germ-network/atproto-pmr-core"
+import { drainDisposal, type DisposeSlice } from "./dispose"
 import type { IngestDeps } from "./ingest"
 import type {
     DidDocumentSink,
+    DisposalIndex,
     InterestIndex,
-    MonitorIndex,
     SecondarySnapshotStore,
     SnapshotStore,
 } from "./storage"
 
 export interface InterestDeps {
     interest: InterestIndex
-    index: Pick<MonitorIndex, "recordsOf">
+    index: DisposalIndex
     snapshot: Pick<SnapshotStore, "deleteRecord"> & Pick<SecondarySnapshotStore, "deleteSecondary">
     secondaries: readonly WatchedRecord[]
+    /** Records per dispose chunk; default `DISPOSE_CHUNK`. */
+    disposeChunk?: number
     didDocuments?: DidDocumentSink
     nowMs(): number
     /** Raised with `null` once a leave has disposed of the DID; see `IngestDeps.onSettled`. */
@@ -30,14 +33,17 @@ export interface InterestDeps {
  * Apply up to `limit` queued transitions, oldest first; returns how many
  * applied. A transition whose KV work fails stays queued for the next tick.
  *
- * A leave deletes the bytes first and then the index rows, the order every
- * write keeps (KV, then index), and withdraws the stored DID document since
- * nothing will keep it current. A transition for an epoch the DID has moved
- * past is dropped: the newer one is queued in its place.
+ * A leave drains its secondaries under `slice`, each chunk's bytes before its
+ * index rows, and stays queued until they are gone; once `slice` is spent,
+ * later leaves wait for the next tick while joins still apply. A finished
+ * leave deletes the declaration's bytes, withdraws the stored DID document,
+ * forgets the DID and raises `onSettled(null)`. A transition for an epoch
+ * the DID has moved past is dropped: the newer one is queued in its place.
  */
 export async function applyInterestTransitions(
     deps: InterestDeps,
-    limit: number
+    limit: number,
+    slice: DisposeSlice
 ): Promise<number> {
     const due = await deps.interest.dueTransitions(limit)
     let applied = 0
@@ -49,8 +55,8 @@ export async function applyInterestTransitions(
             }
             if (t.change === "join") {
                 await deps.interest.oweJoin(t.did, deps.secondaries, t.epoch)
-            } else {
-                await dispose(deps, t.did)
+            } else if ((await dispose(deps, t.did, slice)) === "more") {
+                continue
             }
             await deps.interest.clearTransition(t.did, t.epoch)
             applied += 1
@@ -61,14 +67,17 @@ export async function applyInterestTransitions(
     return applied
 }
 
-async function dispose(deps: InterestDeps, did: string): Promise<void> {
-    const refs = new Map<string, { collection: string; rkey: string }>()
-    for (const r of await deps.index.recordsOf(did)) {
-        refs.set(`${r.collection}/${r.rkey}`, r)
-    }
-    for (const r of deps.secondaries) refs.set(`${r.collection}/${r.rkey}`, r)
+async function dispose(
+    deps: InterestDeps,
+    did: string,
+    slice: DisposeSlice
+): Promise<"done" | "more"> {
+    if ((await drainDisposal(deps, did, slice, deps.disposeChunk)) === "more") return "more"
+    const tail = 1 + deps.secondaries.length
+    if (slice.allowance(tail) < tail) return "more"
+    slice.spend(tail)
     await deps.snapshot.deleteRecord(did)
-    for (const r of refs.values()) {
+    for (const r of deps.secondaries) {
         await deps.snapshot.deleteSecondary({ did, collection: r.collection, rkey: r.rkey })
     }
     await deps.didDocuments?.markDidDocumentStale(did, deps.nowMs())
@@ -76,4 +85,5 @@ async function dispose(deps: InterestDeps, did: string): Promise<void> {
     try {
         await deps.onSettled?.(did, null)
     } catch {}
+    return "done"
 }

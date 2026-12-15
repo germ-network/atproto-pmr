@@ -73,6 +73,15 @@ export interface MonitorEnv<TIngest extends MonitorIngest = MonitorIngest> {
     /** Interest transitions applied per alarm, default 64. */
     INTEREST_BATCH?: string
 
+    /** Wall-clock milliseconds per alarm for disposing of left and gone DIDs' secondaries, default 5000. */
+    DISPOSE_SLICE_MS?: string
+
+    /** Records disposed of per alarm, default `DEFAULT_DISPOSE_MAX_REFS`. */
+    DISPOSE_MAX_REFS?: string
+
+    /** Records per dispose chunk, default `DISPOSE_CHUNK`. */
+    DISPOSE_CHUNK?: string
+
     /**
      * The follow-edge index (D1, schema in `migrations/`): written only by
      * this object, read through `d1FollowEdgeStore` and

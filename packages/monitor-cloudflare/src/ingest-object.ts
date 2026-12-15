@@ -2,6 +2,13 @@ import { DurableObject } from "cloudflare:workers"
 import { DECLARATION_COLLECTION_NSID } from "@germ-network/atproto-pmr-core"
 import {
     applyInterestTransitions,
+    DEFAULT_DISPOSE_MAX_REFS,
+    DEFAULT_DISPOSE_SLICE_MS,
+    DISPOSE_CHUNK,
+    DisposeSlice,
+    drainOwedDisposals,
+    type MaintenanceStatus,
+    type OwedDisposal,
     compareRev,
     decodeEvent,
     fetchRecordCar,
@@ -547,6 +554,10 @@ export class MonitorIngest
                     change TEXT NOT NULL CHECK (change IN ('join', 'leave')),
                     epoch INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS owed_disposals (
+                    did TEXT PRIMARY KEY,
+                    owed_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS edge_ops (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     kind TEXT NOT NULL CHECK (kind IN ('create', 'delete')),
@@ -616,6 +627,14 @@ export class MonitorIngest
                 );
             `)
             this.ensureRecordsWriterState()
+            if (
+                this.db.sql
+                    .exec("SELECT 1 FROM pragma_table_info('interest_transitions') WHERE name = 'queued_at'")
+                    .toArray().length === 0
+            ) {
+                this.db.sql.exec("ALTER TABLE interest_transitions ADD COLUMN queued_at INTEGER")
+                this.db.sql.exec("UPDATE interest_transitions SET queued_at = ?", Date.now())
+            }
             if (
                 this.db.sql
                     .exec("SELECT 1 FROM pragma_table_info('holder_state') WHERE name = 'cause'")
@@ -1449,8 +1468,9 @@ export class MonitorIngest
                     "SELECT did, 1, 1, held_at FROM holder_state WHERE state = 'held'"
             )
             this.db.sql.exec(
-                "INSERT OR IGNORE INTO interest_transitions (did, change, epoch) " +
-                    "SELECT did, 'join', 1 FROM holder_state WHERE state = 'held'"
+                "INSERT OR IGNORE INTO interest_transitions (did, change, epoch, queued_at) " +
+                    "SELECT did, 'join', 1, ? FROM holder_state WHERE state = 'held'",
+                Date.now()
             )
             const gone = this.db.sql
                 .exec<{ did: string }>(
@@ -1505,11 +1525,13 @@ export class MonitorIngest
             )
             const change = want ? "join" : "leave"
             this.db.sql.exec(
-                "INSERT INTO interest_transitions (did, change, epoch) VALUES (?, ?, ?) " +
-                    "ON CONFLICT(did) DO UPDATE SET change = excluded.change, epoch = excluded.epoch",
+                "INSERT INTO interest_transitions (did, change, epoch, queued_at) VALUES (?, ?, ?, ?) " +
+                    "ON CONFLICT(did) DO UPDATE SET change = excluded.change, epoch = excluded.epoch, " +
+                    "queued_at = COALESCE(queued_at, excluded.queued_at)",
                 did,
                 change,
-                epoch
+                epoch,
+                atMs
             )
             if (want) this.queueListingSync(did, atMs, "join")
             else this.dropListingSync(did)
@@ -1678,6 +1700,7 @@ export class MonitorIngest
             did,
             observedAtMs
         )
+        this.db.sql.exec("DELETE FROM owed_disposals WHERE did = ?", did)
         this.reevaluateInterest(did, observedAtMs, ownedBefore)
     }
 
@@ -2232,6 +2255,25 @@ export class MonitorIngest
         }
     }
 
+    private maintenanceStatusSync(): MaintenanceStatus {
+        const count = (table: string, col: string) =>
+            this.db.sql
+                .exec<{ n: number; oldest: number | null }>(
+                    `SELECT COUNT(*) AS n, MIN(${col}) AS oldest FROM ${table}`
+                )
+                .one()
+        const transitions = count("interest_transitions", "queued_at")
+        const disposals = count("owed_disposals", "owed_at")
+        const completed = this.metaOf("maintenance_completed_at")
+        return {
+            lastCompletedAtMs: completed === undefined ? null : Number(completed),
+            transitionsQueued: transitions.n,
+            oldestTransitionQueuedAtMs: transitions.oldest,
+            disposalsOwed: disposals.n,
+            oldestDisposalOwedAtMs: disposals.oldest,
+        }
+    }
+
     /** Aggregate ingest progress for an operator; names no owed or held DID. */
     async ingestStatus(): Promise<MonitorIngestStatus> {
         const now = Date.now()
@@ -2250,6 +2292,7 @@ export class MonitorIngest
                 )
                 .one().n,
             followFrameFailures: this.followFrameFailuresSync(),
+            maintenance: this.maintenanceStatusSync(),
         }
     }
 
@@ -2659,10 +2702,12 @@ export class MonitorIngest
                     .exec<{ epoch: number }>("SELECT epoch FROM interest WHERE did = ?", did)
                     .one()
                 this.db.sql.exec(
-                    "INSERT INTO interest_transitions (did, change, epoch) VALUES (?, 'leave', ?) " +
-                        "ON CONFLICT(did) DO UPDATE SET change = 'leave', epoch = excluded.epoch",
+                    "INSERT INTO interest_transitions (did, change, epoch, queued_at) VALUES (?, 'leave', ?, ?) " +
+                        "ON CONFLICT(did) DO UPDATE SET change = 'leave', epoch = excluded.epoch, " +
+                        "queued_at = COALESCE(queued_at, excluded.queued_at)",
                     did,
-                    epoch
+                    epoch,
+                    Date.now()
                 )
             }
             this.db.sql.exec(
@@ -2964,7 +3009,7 @@ export class MonitorIngest
 
     async forgetLeft(did: string): Promise<void> {
         this.ctx.storage.transactionSync(() => {
-            for (const table of ["records", "rec_pending", "checks", "refresh_requests", "evidence_anchors", "messaging_key_history"]) {
+            for (const table of ["records", "rec_pending", "checks", "refresh_requests", "evidence_anchors", "messaging_key_history", "owed_disposals"]) {
                 this.db.sql.exec(`DELETE FROM ${table} WHERE did = ?`, did)
             }
             this.dropPlcLogSync(did)
@@ -3057,6 +3102,7 @@ export class MonitorIngest
                 verified.cid,
                 verified.verifiedWith
             )
+            this.db.sql.exec("DELETE FROM owed_disposals WHERE did = ?", ref.did)
             this.clearSecondarySync(ref, owedRev)
             return "stored" as const
         })
@@ -3182,15 +3228,73 @@ export class MonitorIngest
         return this.secondaryRevSync(ref)
     }
 
-    async forgetSecondaries(did: string): Promise<void> {
+    // ---- DisposalIndex / OwedDisposalIndex --------------------------------
+
+    async disposalPage(did: string, limit: number): Promise<IndexedRecord[]> {
+        return this.db.sql
+            .exec<{
+                did: string
+                collection: string
+                rkey: string
+                rev: string
+                cid: string
+                verified_with: string
+            }>(
+                "SELECT did, collection, rkey, rev, cid, verified_with FROM records " +
+                    "WHERE did = ?1 AND NOT (collection = ?2 AND rkey = 'self') " +
+                    "ORDER BY collection, rkey LIMIT ?3",
+                did,
+                this.env.MONITOR_COLLECTION,
+                limit
+            )
+            .toArray()
+            .map((r) => ({
+                did: r.did,
+                collection: r.collection,
+                rkey: r.rkey,
+                rev: r.rev,
+                cid: r.cid,
+                verifiedWith: r.verified_with,
+            }))
+    }
+
+    async forgetRecords(records: readonly IndexedRecord[]): Promise<void> {
+        this.ctx.storage.transactionSync(() => {
+            for (const r of records) {
+                this.db.sql.exec(
+                    "DELETE FROM records WHERE did = ? AND collection = ? AND rkey = ? AND rev = ?",
+                    r.did,
+                    r.collection,
+                    r.rkey,
+                    r.rev
+                )
+            }
+        })
+    }
+
+    async oweDisposal(did: string, atMs: number): Promise<void> {
         this.ctx.storage.transactionSync(() => {
             this.db.sql.exec(
-                "DELETE FROM records WHERE did = ?1 AND NOT (collection = ?2 AND rkey = 'self')",
+                "INSERT INTO owed_disposals (did, owed_at) VALUES (?, ?) ON CONFLICT(did) DO NOTHING",
                 did,
-                this.env.MONITOR_COLLECTION
+                atMs
             )
             this.db.sql.exec("DELETE FROM rec_pending WHERE did = ?", did)
         })
+    }
+
+    async owedDisposals(limit: number): Promise<OwedDisposal[]> {
+        return this.db.sql
+            .exec<{ did: string; owed_at: number }>(
+                "SELECT did, owed_at FROM owed_disposals ORDER BY owed_at, did LIMIT ?",
+                limit
+            )
+            .toArray()
+            .map((r) => ({ did: r.did, owedAtMs: r.owed_at }))
+    }
+
+    async completeDisposal(did: string): Promise<void> {
+        this.db.sql.exec("DELETE FROM owed_disposals WHERE did = ?", did)
     }
 
     // ---- SecondaryIntakeIndex ---------------------------------------------
@@ -4125,6 +4229,15 @@ export class MonitorIngest
         return this.db.sql.exec<{ v: string }>("SELECT v FROM meta WHERE k = ?", k).toArray()[0]?.v
     }
 
+    /** A pass that completes late is the first sign the alarm is being cut short. */
+    private warnIfMaintenanceOverdue(nowMs: number): void {
+        const completed = this.metaOf("maintenance_completed_at")
+        const interval = Number.parseInt(this.env.WATCHDOG_INTERVAL_MS, 10)
+        if (completed === undefined || !Number.isFinite(interval) || interval <= 0) return
+        const overdueMs = nowMs - Number(completed)
+        if (overdueMs > 3 * interval) console.warn("monitor: maintenance overdue", { overdueMs })
+    }
+
     private promptWakeDelayMs(): number {
         const configured = Number(this.env.PROMPT_WAKE_DELAY_MS)
         return Number.isInteger(configured) && configured > 0 ? configured : PROMPT_WAKE_DELAY_MS
@@ -4934,26 +5047,9 @@ export class MonitorIngest
             },
             didDocuments: this,
             interest: this,
-            secondaries: { dispose: (did) => this.disposeSecondaries(did) },
+            secondaries: this,
             nowMs: () => Date.now(),
         }
-    }
-
-    /** Every secondary snapshot and index row of `did`, for a repo found gone. */
-    private async disposeSecondaries(did: string): Promise<void> {
-        const store = kvSnapshotStore(this.env)
-        const refs = new Map<string, RecordRef>()
-        for (const r of await this.recordsOf(did)) {
-            if (r.collection === this.env.MONITOR_COLLECTION && r.rkey === "self") continue
-            refs.set(`${r.collection}/${r.rkey}`, r)
-        }
-        for (const r of monitorCollections(this.env)) {
-            refs.set(`${r.collection}/${r.rkey}`, { did, ...r })
-        }
-        for (const r of refs.values()) {
-            await store.deleteSecondary({ did, collection: r.collection, rkey: r.rkey })
-        }
-        await this.forgetSecondaries(did)
     }
 
     private secondaryDeps(): SecondaryDeps {
@@ -5484,6 +5580,7 @@ export class MonitorIngest
             // A later intake writes a fresh prompt request after this commit.
             this.ctx.storage.transactionSync(() => this.setMeta("prompt_at", null))
         }
+        this.warnIfMaintenanceOverdue(now)
         try {
             if (this.socket === null) await this.connect()
         } finally {
@@ -5543,7 +5640,18 @@ export class MonitorIngest
                 console.error("monitor: plc coverage publish failed", errorKind(err))
             }
             // Joins and leaves are applied ahead of the settles; each step
-            // fails alone so a directory outage cannot strand them.
+            // fails alone so a directory outage cannot strand them. Leaves and
+            // gone repos share one dispose slice, started when the first of
+            // them runs, so a huge graph drains over several alarms rather
+            // than starving the settles below.
+            let disposeSlice: DisposeSlice | undefined
+            const slice = () =>
+                (disposeSlice ??= new DisposeSlice(
+                    Date.now() + this.envInt(this.env.DISPOSE_SLICE_MS, DEFAULT_DISPOSE_SLICE_MS),
+                    this.envInt(this.env.DISPOSE_MAX_REFS, DEFAULT_DISPOSE_MAX_REFS),
+                    () => Date.now()
+                ))
+            const disposeChunk = this.envInt(this.env.DISPOSE_CHUNK, DISPOSE_CHUNK)
             for (const [name, step] of [
                 ["unregisters", () => this.applyExpiredUnregisters(Date.now())],
                 ["registration reconcile", () => this.reconcileRegistrations(Date.now())],
@@ -5557,6 +5665,7 @@ export class MonitorIngest
                                 index: this,
                                 snapshot: kvSnapshotStore(this.env),
                                 secondaries: monitorCollections(this.env),
+                                disposeChunk,
                                 didDocuments: this,
                                 nowMs: () => Date.now(),
                                 onSettled: async (did, settled) => {
@@ -5567,7 +5676,23 @@ export class MonitorIngest
                                     }
                                 },
                             },
-                            this.envInt(this.env.INTEREST_BATCH, 64)
+                            this.envInt(this.env.INTEREST_BATCH, 64),
+                            slice()
+                        ),
+                ],
+                [
+                    "owed disposals",
+                    () =>
+                        drainOwedDisposals(
+                            {
+                                index: this,
+                                owed: this,
+                                snapshot: kvSnapshotStore(this.env),
+                                secondaries: monitorCollections(this.env),
+                            },
+                            slice(),
+                            this.envInt(this.env.INTEREST_BATCH, 64),
+                            disposeChunk
                         ),
                 ],
             ] as const) {
@@ -5703,6 +5828,7 @@ export class MonitorIngest
             if (Number.isFinite(interval) && interval > 0) {
                 this.setMeta("maintenance_at", String(Date.now() + interval))
             }
+            this.setMeta("maintenance_completed_at", String(Date.now()))
             await this.reconcileAlarm()
           }
         }

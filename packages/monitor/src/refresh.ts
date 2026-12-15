@@ -403,7 +403,7 @@ async function disposeGone(
 ): Promise<RefreshOutcome> {
     const { ingest } = deps
     if ((await ingest.index.revOf(did)) === null) {
-        if (repoWide) await ingest.secondaries?.dispose(did)
+        if (repoWide) await ingest.secondaries?.oweDisposal(did, nowMs)
         await deps.refreshIndex.markChecked(did, nowMs)
         return "deleted"
     }
@@ -422,7 +422,7 @@ async function disposeGone(
         await settleDeletion(ingest, did, permanent, false, cause)
         outcome = "deleted"
     }
-    if (repoWide) await ingest.secondaries?.dispose(did)
+    if (repoWide) await ingest.secondaries?.oweDisposal(did, nowMs)
     return outcome
 }
 

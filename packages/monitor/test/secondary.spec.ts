@@ -89,7 +89,6 @@ function harness(
             strayOwnBlockProofs: async () => [],
             forgetStrayOwnBlockProof: async () => {},
             secondaryRevOf: async () => indexedRev,
-            forgetSecondaries: async () => {},
         },
         interest: {
             inInterest: async () => opts.inInterest ?? true,
@@ -259,7 +258,7 @@ describe("a repo-level answer on the declaration path", () => {
         error: RecordNotFoundError | "absent",
         held = true
     ) {
-        const dispose = vi.fn(async () => {})
+        const owe = vi.fn(async (_did: string, _atMs: number) => {})
         const onDelete = vi.fn(async () => {})
         const completeDeletion = vi.fn(async () => {})
         // These helper settles model an already-queued declaration at gen 1.
@@ -287,29 +286,29 @@ describe("a repo-level answer on the declaration path", () => {
                     ? ({ kind: "verified-absent" as const, key: KEY, rev: "3m1" })
                     : ({ kind: "unverifiable" as const }),
             interest: { inInterest: async () => true, interestEpoch: async () => 1 },
-            secondaries: { dispose },
+            secondaries: { oweDisposal: owe },
             onDelete,
             nowMs: () => 1,
         } satisfies IngestDeps
-        return { deps, dispose, onDelete, completeDeletion, clearPending }
+        return { deps, owe, onDelete, completeDeletion, clearPending }
     }
 
-    it("a repo-level deletion disposes the profile", async () => {
+    it("a repo-level deletion owes disposal of the profile", async () => {
         for (const reason of ["RepoNotFound", "RepoTakendown", "RepoSuspended", "RepoDeactivated"]) {
             const h = declarationDeps(new RecordNotFoundError("gone", true, reason))
             expect(await settle(h.deps, DID)).toBe("deleted")
-            expect(h.dispose).toHaveBeenCalledWith(DID)
+            expect(h.owe).toHaveBeenCalledWith(DID, 1)
             expect(h.onDelete).toHaveBeenCalledWith(DID)
         }
         const record = declarationDeps(new RecordNotFoundError("no record", false, "RecordNotFound"))
         await settle(record.deps, DID)
-        expect(record.dispose).not.toHaveBeenCalled()
+        expect(record.owe).not.toHaveBeenCalled()
     })
 
     it("a null not-found reason (did:plc tombstone) counts as repo-level", async () => {
         const h = declarationDeps(new RecordNotFoundError("tombstoned", true))
         await settle(h.deps, DID)
-        expect(h.dispose).toHaveBeenCalledWith(DID)
+        expect(h.owe).toHaveBeenCalledWith(DID, 1)
     })
 
     it("a quiet settle for a DID that never held a declaration records nothing", async () => {
@@ -317,12 +316,12 @@ describe("a repo-level answer on the declaration path", () => {
         expect(await settle(absent.deps, DID, { quiet: true })).toBe("deleted")
         expect(absent.completeDeletion).not.toHaveBeenCalled()
         expect(absent.clearPending).toHaveBeenCalledWith(DID, 1)
-        expect(absent.dispose).not.toHaveBeenCalled()
+        expect(absent.owe).not.toHaveBeenCalled()
 
         const repo = declarationDeps(new RecordNotFoundError("gone", true, "RepoNotFound"), false)
         expect(await settle(repo.deps, DID, { quiet: true })).toBe("deleted")
         expect(repo.completeDeletion).not.toHaveBeenCalled()
-        expect(repo.dispose).toHaveBeenCalledWith(DID)
+        expect(repo.owe).toHaveBeenCalledWith(DID, 1)
 
         // Quiet is what makes it so: a real obligation is still recorded.
         const loud = declarationDeps("absent", false)

@@ -187,7 +187,7 @@ function harness(opts: {
         onRegression,
         onDelete,
         interest: { inInterest: async () => true, interestEpoch: async () => 0 },
-        secondaries: { dispose: async (did: string) => void disposed.push(did) },
+        secondaries: { oweDisposal: async (did: string) => void disposed.push(did) },
         nowMs: () => NOW,
     }
     const secondary: SecondaryDeps = {
@@ -213,7 +213,6 @@ function harness(opts: {
                 return "disposed"
             },
             secondaryRevOf: async (ref) => profileRows.get(ref.did)?.rev ?? null,
-            forgetSecondaries: async () => {},
         },
         interest: ingest.interest,
         snapshot: {
