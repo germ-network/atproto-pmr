@@ -21,6 +21,8 @@ import {
     entriesOf,
     everyoneStub,
     inObj,
+    listingRow,
+    setEnv,
     priv,
     queuedDids,
     registeredStub,
@@ -107,6 +109,45 @@ describe("first-owner pass", () => {
             seedInProgressOwner(obj, "did:plc:busy", 99)
             expect((await obj.inProgressCounts(true))["owner-repo"]).toBe(0)
             expect((await obj.inProgressCounts())["owner-repo"]).toBe(1)
+        })
+    })
+
+    it("under the everyone policy a registered first owner is listed ahead of an older held-only one", async () => {
+        const s = everyoneStub("fr")
+        await inObj(s, async (obj) => {
+            for (const [did, registered, queuedAt] of [
+                ["did:plc:heldold", 0, 2],
+                ["did:plc:heldnew", 0, 9],
+                ["did:plc:regold", 1, 1],
+                ["did:plc:regnew", 1, 5],
+            ] as const) {
+                sql(obj, "INSERT INTO holder_state (did, state) VALUES (?, 'held')", did)
+                sql(obj, "INSERT INTO interest (did, member, registered) VALUES (?, 1, ?)", did, registered)
+                sql(obj, "INSERT INTO listing_requeue (did, queued_at) VALUES (?, ?)", did, queuedAt)
+            }
+            expect((await obj.dueListings(Date.now(), 10, true)).map((l) => l.did)).toEqual([
+                "did:plc:regnew",
+                "did:plc:regold",
+                "did:plc:heldnew",
+                "did:plc:heldold",
+            ])
+        })
+    })
+
+    it("among first owners a newer one is listed ahead of an older one", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            for (const [did, queuedAt] of [
+                ["did:plc:older", 1],
+                ["did:plc:newer", 5],
+            ] as const) {
+                sql(obj, "INSERT INTO interest (did, member, registered) VALUES (?, 1, 1)", did)
+                sql(obj, "INSERT INTO listing_requeue (did, queued_at) VALUES (?, ?)", did, queuedAt)
+            }
+            expect((await obj.dueListings(Date.now(), 10, true)).map((l) => l.did)).toEqual([
+                "did:plc:newer",
+                "did:plc:older",
+            ])
         })
     })
 
@@ -210,6 +251,30 @@ describe("first-owner pass — maintenance", () => {
         })
     })
 
+    it("a newly served owner the maintenance mirror could not afford requests a prompt pass", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            setEnv(obj, { GRAPH_STATEMENT_BUDGET: "8", FOLLOW_LISTING_STATEMENT_RESERVE: "8" })
+            stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
+            const dueMirror = obj.dueMirror.bind(obj)
+            let registered = false
+            obj.dueMirror = async (limit, only) => {
+                const due = await dueMirror(limit, only)
+                if (!registered && only === undefined) {
+                    registered = true
+                    await obj.register(NEW)
+                    sql(obj, "DELETE FROM meta WHERE k = 'first_listing_at'")
+                }
+                return due
+            }
+            await priv(obj).runGraphSteps()
+            expect(registered).toBe(true)
+            expect(listingRow(obj, NEW)?.owner_listed_at).toBeTruthy()
+            expect(await graphOwners()).toEqual([])
+            expect(meta(obj, "first_listing_at")).toBeDefined()
+        })
+    })
+
     it("maintenance runs the first-owner pass before the graph mirror", async () => {
         const s = registeredStub("fr")
         const seen: string[] = []
@@ -267,13 +332,13 @@ describe("first-owner pass — prompt wake", () => {
         const s = everyoneStub("fr")
         await inObj(s, async (obj) => {
             stubDeclarations(obj)
-            stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
+            stubNet(obj, { repos: { [NEW]: entriesOf(40) } })
             await obj.owe(NEW, "3m1")
             await promptPass(obj)
             expect((await obj.standingOf(NEW)).owner).toBe(true)
         })
         expect(await graphOwners()).toEqual([NEW])
-        expect((await followsOf(NEW)).length).toBe(2)
+        expect((await followsOf(NEW)).length).toBe(40)
     })
 
     it("an alarm due only for a first listing runs the prompt pass, not maintenance", async () => {
@@ -364,6 +429,30 @@ describe("first-owner pass — prompt wake", () => {
             expect((await obj.standingOf(OTHER)).owner).toBe(true)
             expect(await graphOwners()).toEqual([NEW, OTHER].sort())
         })
+    })
+
+    it("a prompt pass that leaves a first listing draining requests another", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(6000) } })
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.progress_kind).toBeTruthy()
+            expect((await obj.standingOf(NEW)).owner).toBe(false)
+            expect(firstListingAt(obj)).toBeDefined()
+        })
+    })
+
+    it("an owner behind a large first listing is served once it finishes", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(6000) } })
+            for (let i = 0; i < 5 && (i === 0 || firstListingAt(obj) !== undefined); i++) await promptPass(obj)
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+        })
+        expect(await graphOwners()).toEqual([NEW])
+        expect((await followsOf(NEW)).length).toBe(6000)
     })
 
     it("a prompt pass that serves no one requests none", async () => {

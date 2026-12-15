@@ -1556,9 +1556,15 @@ export class MonitorIngest
     /** Wake a prompt pass to list a new owner; an earlier request stands. Never `now`, so a manual alarm still runs maintenance. */
     private requestFirstListingSync(nowMs: number): void {
         const requested = nowMs + this.promptWakeDelayMs()
-        const prior = Number(this.metaOf("first_listing_at"))
-        const next = Number.isFinite(prior) && prior > 0 ? Math.min(prior, requested) : requested
+        const prior = this.firstListingAt()
+        const next = prior > 0 ? Math.min(prior, requested) : requested
         if (next !== prior) this.setMeta("first_listing_at", String(next))
+    }
+
+    /** When a prompt pass is wanted to list a new owner, or 0 for none. */
+    private firstListingAt(): number {
+        const at = Number(this.metaOf("first_listing_at"))
+        return Number.isFinite(at) && at > 0 ? at : 0
     }
 
     /** Ownership of a graph by policy: registered under `registered`, held under `everyone`. */
@@ -3459,8 +3465,12 @@ export class MonitorIngest
                     "FROM listing_requeue q LEFT JOIN listings l ON l.did = q.did " +
                     "WHERE q.unlistable = 0 AND q.not_before <= ?1 " +
                     (firstOwnerOnly ? this.firstOwnerSql() : "") +
-                    "ORDER BY l.progress_kind IS NULL, q.low_priority, " +
-                    "COALESCE(l.progress_began_at, q.queued_at), q.queued_at, q.did LIMIT ?2",
+                    (firstOwnerOnly
+                        ? "ORDER BY l.progress_kind IS NULL, " +
+                          "COALESCE((SELECT i.registered FROM interest i WHERE i.did = q.did), 0) DESC, " +
+                          "q.queued_at DESC, q.did LIMIT ?2"
+                        : "ORDER BY l.progress_kind IS NULL, q.low_priority, " +
+                          "COALESCE(l.progress_began_at, q.queued_at), q.queued_at, q.did LIMIT ?2"),
                 nowMs,
                 limit
             )
@@ -4058,16 +4068,15 @@ export class MonitorIngest
      * each call: the same order of rows as the refresh scan, once per alarm.
      */
     async dueMirror(limit: number, only?: readonly string[]): Promise<GraphMirrorTransition[]> {
-        if (only?.length === 0) return []
         const rows = this.db.sql
             .exec<MirrorSqlRow & PriorSqlRow>(
                 "SELECT s.*, m.did AS m_did, m.owner AS m_owner, m.holder AS m_holder, " +
                     "m.member AS m_member, m.registered AS m_registered FROM (" +
                     this.standingSql(only) +
                     ") s LEFT JOIN graph_mirrored m ON m.did = s.did " +
-                    "WHERE (COALESCE(m.inflight, 0) = 1 OR s.owner <> COALESCE(m.owner, 0) " +
+                    "WHERE COALESCE(m.inflight, 0) = 1 OR s.owner <> COALESCE(m.owner, 0) " +
                     "OR s.holder <> COALESCE(m.holder, 0) " +
-                    "OR s.member <> COALESCE(m.member, 0) OR s.registered <> COALESCE(m.registered, 0)) " +
+                    "OR s.member <> COALESCE(m.member, 0) OR s.registered <> COALESCE(m.registered, 0) " +
                     "ORDER BY s.did LIMIT ?2",
                 only === undefined ? null : JSON.stringify(only),
                 limit
@@ -4417,8 +4426,8 @@ export class MonitorIngest
                       ? 0
                       : Math.max(pending.earliest, declarationCooldown)
                 const keyAt = keysRemain ? Math.max(promptDeadline, keyCooldown) : 0
-                const firstAt = Number(this.metaOf("first_listing_at"))
-                const firstListingWake = Number.isFinite(firstAt) && firstAt > 0
+                const firstAt = this.firstListingAt()
+                const firstListingWake = firstAt > 0
                     ? firstAt > now ? firstAt : now + this.promptWakeDelayMs()
                     : 0
                 const maintenanceWake = maintenanceAt > now ? maintenanceAt : maintenanceAt > 0 ? now + this.promptWakeDelayMs() : 0
@@ -4526,23 +4535,26 @@ export class MonitorIngest
     /**
      * List and serve the owner a flip just made, if one is waiting. The key is
      * cleared before the run, so a flip during it keeps its own wake; an owner
-     * served here asks for another pass, which ends at the first one that serves no one.
+     * served here, or one still draining or just switched to pages, asks for another pass; it ends at the first pass that does neither.
      */
     private async listFirstOwnersPrompt(): Promise<void> {
-        if (this.metaOf("first_listing_at") === undefined) return
+        if (this.firstListingAt() === 0) return
         this.setMeta("first_listing_at", null)
         const budget = statementBudget(this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2)
         const { edges, deps } = this.graphDeps(budget)
+        let progressed = false
         try {
-            await runListings(
+            const outcomes = await runListings(
                 this.listingDeps(edges, budget),
                 this.firstOwnerListingConfig(FIRST_LISTING_REPOS_PROMPT)
             )
+            progressed = outcomes.some((o) => o === "in-progress" || o === "switched-to-paged")
         } catch (err) {
             console.error("monitor: first-owner listing failed", errorKind(err))
         }
         try {
-            if ((await this.mirrorNewlyServed(deps)) > 0) this.requestFirstListingSync(Date.now())
+            const served = await this.mirrorNewlyServed(deps)
+            if (served > 0 || progressed) this.requestFirstListingSync(Date.now())
         } catch (err) {
             console.error("monitor: first-owner mirror failed", errorKind(err))
         }
@@ -5680,8 +5692,8 @@ export class MonitorIngest
         const promptAt = Number(this.metaOf("prompt_at"))
         const maintenanceDue = Number.isFinite(maintenanceAt) && maintenanceAt > 0 && maintenanceAt <= now
         const promptDue = Number.isFinite(promptAt) && promptAt > 0 && promptAt <= now
-        const firstAt = Number(this.metaOf("first_listing_at"))
-        const firstListingDue = Number.isFinite(firstAt) && firstAt > 0 && firstAt <= now
+        const firstAt = this.firstListingAt()
+        const firstListingDue = firstAt > 0 && firstAt <= now
         if (!maintenanceDue && (promptDue || firstListingDue)) {
             await this.runPromptPass(now)
             return
@@ -5692,6 +5704,7 @@ export class MonitorIngest
             this.ctx.storage.transactionSync(() => this.setMeta("prompt_at", null))
         }
         this.warnIfMaintenanceOverdue(now)
+        let graphStepsMs: number | null = null
         try {
             if (this.socket === null) await this.connect()
         } finally {
@@ -5929,17 +5942,20 @@ export class MonitorIngest
                     this.envInt(this.env.WINDOW_RETENTION_SECONDS, 604_800) * 1000,
                 nowMs: () => Date.now(),
             })
+            const graphStartedAt = Date.now()
             try {
                 await this.runGraphSteps()
             } catch (err) {
                 console.error("monitor: graph steps failed", errorKind(err))
             }
+            graphStepsMs = Date.now() - graphStartedAt
           } finally {
             const interval = Number.parseInt(this.env.WATCHDOG_INTERVAL_MS, 10)
             if (Number.isFinite(interval) && interval > 0) {
                 this.setMeta("maintenance_at", String(Date.now() + interval))
             }
             this.setMeta("maintenance_completed_at", String(Date.now()))
+            console.log("monitor: maintenance", { elapsedMs: Date.now() - now, graphStepsMs })
             await this.reconcileAlarm()
           }
         }
