@@ -104,7 +104,9 @@ describe("first-owner pass", () => {
             await obj.queueListing(NEW, Date.now() + 1, "stale")
             expect((await obj.dueListings(Date.now(), 10)).map((l) => l.did)).toEqual([NEW])
             expect(await obj.dueListings(Date.now(), 10, true)).toEqual([])
-            expect(await obj.inProgressCounts(true)).toEqual({ "owner-repo": 0, "owner-paged": 0, mutual: 0 })
+            seedInProgressOwner(obj, "did:plc:busy", 99)
+            expect((await obj.inProgressCounts(true))["owner-repo"]).toBe(0)
+            expect((await obj.inProgressCounts())["owner-repo"]).toBe(1)
         })
     })
 
@@ -194,6 +196,18 @@ describe("first-owner pass — maintenance", () => {
         })
         expect(await graphOwners()).toEqual([NEW])
         expect((await followsOf(NEW)).length).toBe(3)
+    })
+
+    it("owners the maintenance first-owner pass leaves unlisted keep a prompt wake", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            for (const d of ["a", "b", "c"]) await obj.register(`did:plc:wake${d}`)
+            stubNet(obj, {})
+        })
+        await alarm(s)
+        await inObj(s, async (obj) => {
+            expect(meta(obj, "first_listing_at")).toBeDefined()
+        })
     })
 
     it("maintenance runs the first-owner pass before the graph mirror", async () => {

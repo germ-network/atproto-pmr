@@ -183,9 +183,9 @@ export interface ListingIndex {
      * ones that hold staged rows. A deferred listing with nothing staged
      * holds none, so failing DIDs cannot fill the caps; staged rows exist
      * only after a successful fetch, so a deferred holder is waiting on a
-     * D1 failure, not on its DID.
+     * D1 failure, not on its DID. `firstOwnerOnly`: count only first owner
+     * listings' slots.
      */
-    /** `firstOwnerOnly`: count only first owner listings' slots. */
     inProgressCounts(firstOwnerOnly?: boolean): Promise<Record<ListingKind, number>>
     /** Queued listings due now and not in progress (the stale re-queue tops this up). */
     dueQueuedCount(nowMs: number): Promise<number>

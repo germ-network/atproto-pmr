@@ -264,7 +264,7 @@ const LISTRECORDS_IN_PROGRESS = 100
 const FIRST_LISTING_PAGES = 20
 /** Owner repos one maintenance alarm's first-owner pass fetches. */
 const FIRST_LISTING_REPOS_MAINTENANCE = 2
-/** Owner repos one prompt pass fetches: it runs ahead of key drain and settle, so it is kept to one. */
+/** Owner repos one prompt pass fetches: it delays the next pass's key drain and settle, so it is kept to one. */
 const FIRST_LISTING_REPOS_PROMPT = 1
 /** Stale listings queued per alarm, counting what is already due. */
 const STALE_RELIST_PER_ALARM = 200
@@ -4170,13 +4170,11 @@ export class MonitorIngest
         for (const [name, step] of [
             [
                 "first-owner listings",
-                () => {
-                    this.setMeta("first_listing_at", null)
-                    return runListings(
+                () =>
+                    runListings(
                         this.listingDeps(edges, budget),
                         this.firstOwnerListingConfig(FIRST_LISTING_REPOS_MAINTENANCE)
-                    )
-                },
+                    ),
             ],
             [
                 "graph mirror",
@@ -4201,7 +4199,13 @@ export class MonitorIngest
                     }),
             ],
             ["listings", () => runListings(this.listingDeps(edges, budget), this.listingConfig())],
-            ["newly served mirror", () => this.mirrorNewlyServed(deps)],
+            [
+                "newly served mirror",
+                async () => {
+                    await this.mirrorNewlyServed(deps)
+                    if (this.newlyServed.size > 0) this.requestFirstListingSync(Date.now())
+                },
+            ],
             [
                 "edge flush",
                 () =>
