@@ -4217,12 +4217,6 @@ export class MonitorIngest
         }
     }
 
-    /**
-     * The graph mirror, edge-log flush, re-count drain and the daily
-     * reconciles, sharing one D1 statement budget. Each runs
-     * alone: a D1 outage costs neither the other steps nor the alarm's
-     * re-arm.
-     */
     /** One maintenance pass's D1 statement budget, shared by its prompt checkpoints and graph steps. */
     private maintenanceBudget(): StatementBudget {
         return statementBudget(this.envInt(this.env.GRAPH_STATEMENT_BUDGET, 1000))
@@ -4246,7 +4240,24 @@ export class MonitorIngest
      * maintenance began, list that owner now, on the maintenance budget,
      * instead of after the whole alarm.
      */
-    private async promptCheckpoint(budget: StatementBudget): Promise<void> {}
+    private async promptCheckpoint(budget: StatementBudget): Promise<void> {
+        if (this.firstListingAt() === 0) return
+        await this.listFirstOwnersPrompt(budget)
+    }
+
+    /**
+     * The graph mirror, edge-log flush, re-count drain and the daily
+     * reconciles, sharing one D1 statement budget. Each runs
+     * alone: a D1 outage costs neither the other steps nor the alarm's
+     * re-arm.
+     */
+    private async safeCheckpoint(budget: StatementBudget): Promise<void> {
+        try {
+            await this.promptCheckpoint(budget)
+        } catch (err) {
+            console.error("monitor: prompt checkpoint failed", errorKind(err))
+        }
+    }
 
     private async runGraphSteps(budget: StatementBudget = this.maintenanceBudget()): Promise<void> {
         const { edges, deps } = this.graphDeps(budget)
@@ -4604,7 +4615,7 @@ export class MonitorIngest
                 if (await this.drainKeys()) this.recordCooldownSync("key", Date.now())
                 else this.clearCooldownSync("key")
             }
-            await this.settleDeclarationBatch()
+            await this.settleDeclarationBatch(this.stepSlice())
             await this.listFirstOwnersPrompt()
         })().finally(async () => {
             this.alarmPass = null
@@ -4619,16 +4630,16 @@ export class MonitorIngest
      * served here, or one still draining or just switched to pages, asks for
      * another pass; it ends at the first pass that does neither. A paged fetch
      * more than a collection's cap of pages deep stops the chain instead, so a
-     * source that never ends its pages is left to maintenance.
-     */
-    /**
-     * With `shared`, lists on that budget and only when it still covers a
-     * listing; otherwise on a budget of its own.
+     * source that never ends its pages is left to maintenance. With `shared`,
+     * lists on that budget, and only when it still covers a listing: the
+     * request is kept for after the alarm otherwise.
      */
     private async listFirstOwnersPrompt(shared?: StatementBudget): Promise<void> {
         if (this.firstListingAt() === 0) return
+        const need = this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2
+        if (shared !== undefined && shared.remaining < need) return
         this.setMeta("first_listing_at", null)
-        const budget = statementBudget(this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2)
+        const budget = shared ?? statementBudget(need)
         const { edges, deps } = this.graphDeps(budget)
         let progressed = false
         try {
@@ -4665,7 +4676,7 @@ export class MonitorIngest
                     .map((row) => `${row.did}:${row.rev}:${row.owedGen ?? ""}:${row.attempts}:${row.notBeforeMs}:${row.quiet}`)
                     .sort()
                     .join("|")
-            })
+            }, slice)
         } catch (err) {
             console.error("monitor: settle failed", errorKind(err))
         }
@@ -4687,7 +4698,9 @@ export class MonitorIngest
             .sort()
             .join("|")
         const pending = this.pendingStateSync(Date.now())
-        if (pending.due && before === after) this.recordCooldownSync("declaration", Date.now())
+        // Rows the slice never reached are untouched, so equal state is not a stall.
+        const cutShort = slice !== undefined && slice.allowance(1) === 0
+        if (pending.due && before === after && !cutShort) this.recordCooldownSync("declaration", Date.now())
         else this.clearCooldownSync("declaration")
     }
 
@@ -5795,6 +5808,7 @@ export class MonitorIngest
         }
         this.warnIfMaintenanceOverdue(now)
         let graphStepsMs: number | null = null
+        const budget = this.maintenanceBudget()
         try {
             if (this.socket === null) await this.connect()
         } finally {
@@ -5829,7 +5843,8 @@ export class MonitorIngest
                         fetchAuditLog: (did) => fetchPlcAuditLog(did, fetch),
                         nowMs: () => Date.now(),
                     },
-                    this.envInt(this.env.PLC_LOG_DRAIN_BATCH, 20)
+                    this.envInt(this.env.PLC_LOG_DRAIN_BATCH, 20),
+                    this.stepSlice()
                 )
                 const published = await this.publishPlcLogs(PLC_LOG_PUBLISH_BATCH)
                 if (published.published > 0 || published.remaining > 0) {
@@ -5853,6 +5868,7 @@ export class MonitorIngest
             } catch (err) {
                 console.error("monitor: plc coverage publish failed", errorKind(err))
             }
+            await this.safeCheckpoint(budget)
             // Joins and leaves are applied ahead of the settles; each step
             // fails alone so a directory outage cannot strand them. Leaves and
             // gone repos share one dispose slice, started when the first of
@@ -5916,6 +5932,7 @@ export class MonitorIngest
                     console.error(`monitor: ${name} failed`, errorKind(err))
                 }
             }
+            await this.safeCheckpoint(budget)
             // Before settling, so a DID this sweep just discovered is
             // eligible for the same tick's settle pass rather than
             // waiting a full watchdog interval — `SETTLE_BATCH` still
@@ -5954,15 +5971,19 @@ export class MonitorIngest
                 console.error("monitor: evidence refresh sweep failed", errorKind(err))
             }
             try {
-                await this.settleDeclarationBatch()
+                await this.settleDeclarationBatch(this.stepSlice())
             } catch (err) {
                 console.error("monitor: settle failed", errorKind(err))
             }
+            await this.safeCheckpoint(budget)
             const batch = this.settleBatch()
             try {
                 await settleSecondaryDue(
                     this.secondaryDeps(),
-                    Number.isFinite(batch) ? batch : 32
+                    Number.isFinite(batch) ? batch : 32,
+                    undefined,
+                    "records",
+                    this.stepSlice()
                 )
             } catch (err) {
                 console.error("monitor: secondary settle failed", errorKind(err))
@@ -5972,7 +5993,8 @@ export class MonitorIngest
                     this.secondaryDeps(),
                     this.envInt(this.env.OWN_BLOCK_SETTLE_BATCH, OWN_BLOCK_SETTLE_BATCH),
                     undefined,
-                    "own-blocks"
+                    "own-blocks",
+                    this.stepSlice()
                 )
             } catch (err) {
                 console.error("monitor: own-block settle failed", errorKind(err))
@@ -5985,6 +6007,7 @@ export class MonitorIngest
             } catch (err) {
                 console.error("monitor: own-block disposal failed", errorKind(err))
             }
+            await this.safeCheckpoint(budget)
             try {
                 await this.publishFirehoseCoverage()
             } catch (err) {
@@ -6015,6 +6038,7 @@ export class MonitorIngest
                             86_400_000
                         ),
                         limit: this.envInt(this.env.REFRESH_BATCH, 64),
+                        slice: this.stepSlice(),
                     }
                 )
                 console.log("monitor: refresh", refreshed)
@@ -6034,7 +6058,7 @@ export class MonitorIngest
             })
             const graphStartedAt = Date.now()
             try {
-                await this.runGraphSteps()
+                await this.runGraphSteps(budget)
             } catch (err) {
                 console.error("monitor: graph steps failed", errorKind(err))
             }

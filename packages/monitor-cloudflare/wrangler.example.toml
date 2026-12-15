@@ -105,6 +105,11 @@ BACKFILL_BATCH = "100"
 REFRESH_BATCH = "64"
 REFRESH_STALE_AFTER_MS = "3600000"
 
+# Wall-clock budget of each fetch-bound maintenance step (PLC logs, declaration
+# and secondary settles, refresh): a step stops between rows once it passes
+# this, and the rest stay due for the next alarm.
+MAINTENANCE_STEP_SLICE_MS = "5000"
+
 # The follow-edge index: getRepo listings fetched per alarm (one at a time), the D1
 # statements they may take per alarm out of GRAPH_STATEMENT_BUDGET, the record
 # count and repo size past which an owner is listed by listRecords pages
