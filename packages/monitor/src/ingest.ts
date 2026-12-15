@@ -46,6 +46,7 @@ import {
     type OwedDisposalIndex,
 } from "./storage"
 import { errorKind } from "./log-safe"
+import type { DisposeSlice } from "./dispose"
 
 /** The authoritative record, as fetched from the DID's own PDS. */
 export interface FetchedRecord {
@@ -861,13 +862,16 @@ export async function settleDue(
     /** Given the cap `retryCapMs` answered for the DID, so a test cannot
      * skip the cap choice. */
     backoffMs: (attempts: number, capMs: number) => number = settleRetryBackoffMs,
-    onSelected?: (pending: readonly PendingFetch[]) => void
+    onSelected?: (pending: readonly PendingFetch[]) => void,
+    /** Stops the batch between DIDs once spent; unvisited rows stay due. */
+    slice?: DisposeSlice
 ): Promise<number> {
     const now = deps.nowMs()
     const due = await deps.index.duePending(now, limit)
     onSelected?.(due)
     let settled = 0
     for (const p of due) {
+        if (slice && slice.allowance(1) === 0) break
         // Legacy adapters may omit owedGen. Capture their fallback before
         // awaiting the PDS so a newer obligation cannot be deferred for this
         // failed attempt.
@@ -901,6 +905,7 @@ export async function settleDue(
                 console.error("monitor: settle defer failed", errorKind(deferErr))
             }
         }
+        slice?.spend(1)
     }
     return settled
 }

@@ -714,6 +714,8 @@ describe("listing queue and the alarm", () => {
                     return original(...a)
                 }
             }
+            // Pins the graph steps' order; checkpoints between maintenance steps list first owners earlier.
+            ;(obj as unknown as { promptCheckpoint(): Promise<void> }).promptCheckpoint = async () => {}
         })
         await alarm(s)
         expect(seen.slice(0, 5)).toEqual(["dueListings", "dueMirror", "dueQueuedCount", "dueListings", "edgeOps"])

@@ -28,6 +28,7 @@ import type { HeadRev } from "./fetch-record"
 import { settleSecondary, type SecondaryDeps } from "./secondary"
 import { compareRev, type GoneCause, type VerifiedDeclarationWrite } from "./storage"
 import { errorKind } from "./log-safe"
+import type { DisposeSlice } from "./dispose"
 
 /** When a stored snapshot was last confirmed current, for the rev it was confirmed at. */
 export interface SnapshotCheck {
@@ -143,6 +144,8 @@ export async function refreshDue(
         limit: number
         /** How stale a never-held DID's snapshots may get. */
         nonHolderStaleAfterMs: number
+        /** Stops the batch between DIDs once spent; unvisited DIDs stay due. */
+        slice?: DisposeSlice
     }
 ): Promise<RefreshResult> {
     const dids = await deps.refreshIndex.dueRefresh(
@@ -158,7 +161,10 @@ export async function refreshDue(
         deleted: 0,
         failed: 0,
     }
+    let visited = 0
     for (const did of dids) {
+        if (opts.slice && opts.slice.allowance(1) === 0) break
+        visited += 1
         let outcome: RefreshOutcome
         try {
             outcome = await refreshOne(deps, did, opts.nowMs)
@@ -168,8 +174,9 @@ export async function refreshDue(
             await deps.refreshIndex.markAttempted(did, opts.nowMs).catch(() => {})
         }
         outcomes[outcome] += 1
+        opts.slice?.spend(1)
     }
-    return { checked: dids.length, outcomes }
+    return { checked: visited, outcomes }
 }
 
 /** A terminal answer that is about the repo or the DID, not about one record. */
