@@ -4240,15 +4240,27 @@ export class MonitorIngest
      * maintenance began, list that owner now, on the maintenance budget,
      * instead of after the whole alarm.
      */
-    private async promptCheckpoint(budget: StatementBudget): Promise<void> {
+    private async promptCheckpoint(
+        budget: StatementBudget,
+        floor = this.firstListingFloor(budget)
+    ): Promise<void> {
         if (this.firstListingAt() === 0) return
-        await this.listFirstOwnersPrompt(budget)
+        await this.listFirstOwnersPrompt(budget, floor)
+    }
+
+    /**
+     * The budget level first-owner listings in one maintenance pass may not
+     * take it below, however many checkpoints and steps list, so a burst of
+     * new owners leaves the graph steps their statements.
+     */
+    private firstListingFloor(budget: StatementBudget): number {
+        return budget.remaining - Math.min(FIRST_LISTING_MAINTENANCE_RESERVE, this.listingReserve())
     }
 
     /** A failed checkpoint costs neither the later steps nor the alarm's re-arm. */
-    private async safeCheckpoint(budget: StatementBudget): Promise<void> {
+    private async safeCheckpoint(budget: StatementBudget, floor: number): Promise<void> {
         try {
-            await this.promptCheckpoint(budget)
+            await this.promptCheckpoint(budget, floor)
         } catch (err) {
             console.error("monitor: prompt checkpoint failed", errorKind(err))
         }
@@ -4260,7 +4272,10 @@ export class MonitorIngest
      * alone: a D1 outage costs neither the other steps nor the alarm's
      * re-arm.
      */
-    private async runGraphSteps(budget: StatementBudget = this.maintenanceBudget()): Promise<void> {
+    private async runGraphSteps(
+        budget: StatementBudget = this.maintenanceBudget(),
+        listingFloor = this.firstListingFloor(budget)
+    ): Promise<void> {
         const { edges, deps } = this.graphDeps(budget)
         const blocks = d1BlockEdgeWriter(this.env.graph!, budget)
         const owners = { edges, interest: this, nowMs: deps.nowMs }
@@ -4268,14 +4283,14 @@ export class MonitorIngest
         for (const [name, step] of [
             [
                 "first-owner listings",
-                () =>
-                    runListings(
+                async () => {
+                    const allowance = budget.remaining - listingFloor
+                    if (allowance <= 0) return []
+                    return runListings(
                         this.listingDeps(edges, budget),
-                        this.firstOwnerListingConfig(
-                            FIRST_LISTING_REPOS_MAINTENANCE,
-                            Math.min(FIRST_LISTING_MAINTENANCE_RESERVE, this.listingReserve())
-                        )
-                    ),
+                        this.firstOwnerListingConfig(FIRST_LISTING_REPOS_MAINTENANCE, allowance)
+                    )
+                },
             ],
             [
                 "graph mirror",
@@ -4632,21 +4647,21 @@ export class MonitorIngest
      * another pass; it ends at the first pass that does neither. A paged fetch
      * more than a collection's cap of pages deep stops the chain instead, so a
      * source that never ends its pages is left to maintenance. With `shared`,
-     * lists on that budget, and only when it still covers a listing: the
-     * request is kept for after the alarm otherwise.
+     * lists on that budget, taking it no lower than `floor`: the request is
+     * kept for after the alarm once nothing is left above it.
      */
-    private async listFirstOwnersPrompt(shared?: StatementBudget): Promise<void> {
+    private async listFirstOwnersPrompt(shared?: StatementBudget, floor = 0): Promise<void> {
         if (this.firstListingAt() === 0) return
-        const need = this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2
-        if (shared !== undefined && shared.remaining < need) return
+        const allowance = shared === undefined ? this.listingReserve() : shared.remaining - floor
+        if (allowance <= 0) return
         this.setMeta("first_listing_at", null)
-        const budget = shared ?? statementBudget(need)
+        const budget = shared ?? statementBudget(this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2)
         const { edges, deps } = this.graphDeps(budget)
         let progressed = false
         try {
             const outcomes = await runListings(
                 this.listingDeps(edges, budget),
-                this.firstOwnerListingConfig(FIRST_LISTING_REPOS_PROMPT)
+                this.firstOwnerListingConfig(FIRST_LISTING_REPOS_PROMPT, allowance)
             )
             progressed =
                 outcomes.includes("switched-to-paged") ||
@@ -5814,6 +5829,7 @@ export class MonitorIngest
         } finally {
           try {
             const budget = this.maintenanceBudget()
+            const listingFloor = this.firstListingFloor(budget)
             try {
                 await this.connectPlc()
             } catch (err) {
@@ -5869,7 +5885,7 @@ export class MonitorIngest
             } catch (err) {
                 console.error("monitor: plc coverage publish failed", errorKind(err))
             }
-            await this.safeCheckpoint(budget)
+            await this.safeCheckpoint(budget, listingFloor)
             // Joins and leaves are applied ahead of the settles; each step
             // fails alone so a directory outage cannot strand them. Leaves and
             // gone repos share one dispose slice, started when the first of
@@ -5933,7 +5949,7 @@ export class MonitorIngest
                     console.error(`monitor: ${name} failed`, errorKind(err))
                 }
             }
-            await this.safeCheckpoint(budget)
+            await this.safeCheckpoint(budget, listingFloor)
             // Before settling, so a DID this sweep just discovered is
             // eligible for the same tick's settle pass rather than
             // waiting a full watchdog interval — `SETTLE_BATCH` still
@@ -5976,7 +5992,7 @@ export class MonitorIngest
             } catch (err) {
                 console.error("monitor: settle failed", errorKind(err))
             }
-            await this.safeCheckpoint(budget)
+            await this.safeCheckpoint(budget, listingFloor)
             const batch = this.settleBatch()
             try {
                 await settleSecondaryDue(
@@ -6008,7 +6024,7 @@ export class MonitorIngest
             } catch (err) {
                 console.error("monitor: own-block disposal failed", errorKind(err))
             }
-            await this.safeCheckpoint(budget)
+            await this.safeCheckpoint(budget, listingFloor)
             try {
                 await this.publishFirehoseCoverage()
             } catch (err) {
@@ -6059,7 +6075,7 @@ export class MonitorIngest
             })
             const graphStartedAt = Date.now()
             try {
-                await this.runGraphSteps(budget)
+                await this.runGraphSteps(budget, listingFloor)
             } catch (err) {
                 console.error("monitor: graph steps failed", errorKind(err))
             }

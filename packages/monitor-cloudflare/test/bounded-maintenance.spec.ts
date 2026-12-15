@@ -28,9 +28,9 @@ type Hooks = {
     cooldownUntilSync(name: string): number
     settleDeclarationBatch(slice?: DisposeSlice): Promise<void>
     runPromptPass(nowMs: number): Promise<void>
-    promptCheckpoint(budget: StatementBudget): Promise<void>
+    promptCheckpoint(budget: StatementBudget, floor?: number): Promise<void>
     listFirstOwnersPrompt(shared?: StatementBudget): Promise<void>
-    runGraphSteps(budget?: StatementBudget): Promise<void>
+    runGraphSteps(budget?: StatementBudget, floor?: number): Promise<void>
 }
 const hooks = (obj: MonitorIngest) => obj as unknown as Hooks & Record<string, unknown>
 const o = (obj: MonitorIngest) => obj as unknown as Record<string, (...args: never[]) => unknown>
@@ -217,12 +217,11 @@ describe("bounded maintenance", () => {
             const net = stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
             const wake = meta(obj, "first_listing_at")
             expect(wake).toBeDefined()
-            await hooks(obj).promptCheckpoint(statementBudget(1))
-            expect(meta(obj, "first_listing_at")).toBe(wake)
-            await hooks(obj).promptCheckpoint(statementBudget(priv(obj).listingReserve() + 9))
+            const budget = statementBudget(1000)
+            await hooks(obj).promptCheckpoint(budget, budget.remaining)
             expect(meta(obj, "first_listing_at")).toBe(wake)
             expect(net.repoFetches).toEqual([])
-            await hooks(obj).promptCheckpoint(statementBudget(1000))
+            await hooks(obj).promptCheckpoint(budget, budget.remaining - 1)
             expect(net.repoFetches).toEqual([NEW])
         })
     })
@@ -240,9 +239,9 @@ describe("bounded maintenance", () => {
                 return budget
             }
             const runGraphSteps = hooks(obj).runGraphSteps.bind(obj)
-            hooks(obj).runGraphSteps = (b?: StatementBudget) => {
+            hooks(obj).runGraphSteps = (b?: StatementBudget, floor?: number) => {
                 atGraphSteps = { budget: b, remaining: budget.remaining }
-                return runGraphSteps(b)
+                return runGraphSteps(b, floor)
             }
             await obj.register(NEW)
             stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
@@ -252,5 +251,31 @@ describe("bounded maintenance", () => {
         expect(atGraphSteps?.budget).toBe(budget)
         expect(atGraphSteps!.remaining).toBeLessThan(1000)
         expect(1000 - atGraphSteps!.remaining).toBeLessThan(reserve)
+    })
+
+    it("first-owner listings across all checkpoints and the graph step spend at most the first-listing reserve of one maintenance budget", async () => {
+        const s = registeredStub("bm")
+        const budget = statementBudget(1000)
+        let atQueuedCount: number | undefined
+        let reserve = 0
+        await inObj(s, async (obj) => {
+            reserve = priv(obj).listingReserve()
+            hooks(obj).maintenanceBudget = () => budget
+            const original = o(obj).dueQueuedCount!.bind(obj)
+            o(obj).dueQueuedCount = ((...args: never[]) => {
+                atQueuedCount ??= budget.remaining
+                return original(...args)
+            }) as never
+            const repos: Record<string, ReturnType<typeof entriesOf>> = {}
+            for (let i = 0; i < 12; i++) {
+                const did = `did:plc:burst${i}`
+                repos[did] = entriesOf(3000)
+                await obj.register(did)
+            }
+            stubNet(obj, { repos })
+        })
+        await alarm(s)
+        expect(atQueuedCount).toBeDefined()
+        expect(1000 - atQueuedCount!).toBeLessThanOrEqual(Math.min(150, reserve) + 2 * 5 * 6)
     })
 })
