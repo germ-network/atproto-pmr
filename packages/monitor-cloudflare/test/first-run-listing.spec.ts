@@ -313,7 +313,8 @@ describe("first-owner pass — maintenance", () => {
     it("owners the maintenance first-owner pass leaves unlisted keep a prompt wake", async () => {
         const s = registeredStub("fr")
         await inObj(s, async (obj) => {
-            for (const d of ["a", "b", "c"]) await obj.register(`did:plc:wake${d}`)
+            // More than the checkpoints (one repo each) and maintenance's own pass can list.
+            for (const d of "abcdefghij") await obj.register(`did:plc:wake${d}`)
             stubNet(obj, {})
         })
         await alarm(s)
