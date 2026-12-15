@@ -143,17 +143,19 @@ describe("owner listing from getRepo", () => {
     })
 
     it("the graph mirror is capped to leave FOLLOW_LISTING_STATEMENT_RESERVE", async () => {
+        // Earlier tests' directory keys would be joined and settled in this alarm, spending budget.
+        for (const { name } of (await testEnv.pmrDirectory.list()).keys) await testEnv.pmrDirectory.delete(name)
         const s = registeredStub("l")
         const limits = await inObj(s, async (obj) => {
             setEnv(obj, { GRAPH_MIRROR_BATCH: "200", GRAPH_STATEMENT_BUDGET: "1000" })
             const seen: number[] = []
             const original = obj.dueMirror.bind(obj)
-            obj.dueMirror = (limit: number) => {
-                seen.push(limit)
-                return original(limit)
+            obj.dueMirror = (limit: number, only?: readonly string[]) => {
+                if (only === undefined) seen.push(limit)
+                return original(limit, only)
             }
-            return { seen, obj }
-        }).then(async ({ seen }) => {
+            return seen
+        }).then(async (seen) => {
             await alarm(s)
             return seen
         })
@@ -710,7 +712,7 @@ describe("listing queue and the alarm", () => {
             for (const name of ["dueMirror", "dueQueuedCount", "dueListings", "edgeOps"] as const) {
                 const original = obj[name].bind(obj) as (...a: unknown[]) => Promise<unknown>
                 ;(obj as unknown as Record<string, unknown>)[name] = (...a: unknown[]) => {
-                    seen.push(name)
+                    if (name !== "dueMirror" || a[1] === undefined) seen.push(name)
                     return original(...a)
                 }
             }

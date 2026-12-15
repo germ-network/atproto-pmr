@@ -428,7 +428,10 @@ export interface MonitorIndex extends HeldStateIndex {
      */
     isDeleted(did: string): Promise<boolean>
 
-    /** Retry queue. A fetch that failed is owed until it succeeds. */
+    /**
+     * Retry queue. A fetch that failed is owed until it succeeds. The order
+     * is implementation-defined but must not starve any due row.
+     */
     duePending(nowMs: number, limit: number): Promise<PendingFetch[]>
     /** Counts the attempt and keeps `failure` on the row, so an operator can
      * see why a DID is still owed without searching logs. When

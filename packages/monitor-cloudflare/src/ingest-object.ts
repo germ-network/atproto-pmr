@@ -706,6 +706,16 @@ export class MonitorIngest
             ) {
                 this.db.sql.exec("ALTER TABLE pending ADD COLUMN selection_turn INTEGER NOT NULL DEFAULT 0")
             }
+            if (
+                this.db.sql
+                    .exec("SELECT 1 FROM pragma_table_info('pending') WHERE name = 'first_sighting'")
+                    .toArray().length === 0
+            ) {
+                this.db.sql.exec("ALTER TABLE pending ADD COLUMN first_sighting INTEGER NOT NULL DEFAULT 0")
+            }
+            this.db.sql.exec(
+                "CREATE INDEX IF NOT EXISTS pending_first_sighting ON pending (selection_turn, did) WHERE first_sighting = 1"
+            )
             this.db.sql.exec("CREATE INDEX IF NOT EXISTS pending_by_turn ON pending (selection_turn, did, not_before)")
             this.db.sql.exec("CREATE INDEX IF NOT EXISTS pending_by_not_before ON pending (not_before, selection_turn, did)")
             // Explicitly assigned turns are the fairness path for current
@@ -1307,17 +1317,21 @@ export class MonitorIngest
                 return { outcome: "duplicate" }
             }
             // A new event is news about the DID: it ends any retry backoff.
+            // No held rev means a live declaration from a DID not currently
+            // held: it is marked a first sighting and never unmarked.
             this.db.sql.exec(
-                "INSERT INTO pending (did, rev, attempts, not_before, owed_gen, owed_since_us, owed_at, selection_turn) " +
-                    "VALUES (?, ?, 0, 0, ?, ?, ?, ?) " +
+                "INSERT INTO pending (did, rev, attempts, not_before, owed_gen, owed_since_us, owed_at, selection_turn, first_sighting) " +
+                    "VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?) " +
                     "ON CONFLICT(did) DO UPDATE SET rev = excluded.rev, quiet = 0, " +
-                    `attempts = 0, not_before = 0, owed_gen = excluded.owed_gen, ${KEEP_EARLIER_STAMP}`,
+                    "attempts = 0, not_before = 0, owed_gen = excluded.owed_gen, " +
+                    `first_sighting = MAX(pending.first_sighting, excluded.first_sighting), ${KEEP_EARLIER_STAMP}`,
                 event.did,
                 event.rev,
                 this.nextOweGen(),
                 streamTimeUs(cursor),
                 Date.now(),
-                this.nextSelectionTurnSync()
+                this.nextSelectionTurnSync(),
+                known ? 0 : 1
             )
             this.requestPromptSync(Date.now())
             this.db.sql.exec(
@@ -2198,14 +2212,26 @@ export class MonitorIngest
     async duePending(nowMs: number, limit: number): Promise<PendingFetch[]> {
         const bounded = Math.max(1, Math.min(MAX_SETTLE_BATCH, Math.floor(limit) || MAX_SETTLE_BATCH))
         return this.ctx.storage.transactionSync(() => {
-            const rows = this.db.sql
-                .exec<{ did: string; rev: string; attempts: number; not_before: number; quiet: number; owed_gen: number }>(
-                    "SELECT did, rev, attempts, not_before, quiet, owed_gen FROM pending " +
-                        "WHERE not_before <= ? ORDER BY selection_turn, did LIMIT ?",
+            type Row = { did: string; rev: string; attempts: number; not_before: number; quiet: number; owed_gen: number }
+            const select = "SELECT did, rev, attempts, not_before, quiet, owed_gen FROM pending WHERE not_before <= ?"
+            // First sightings go first but leave a quarter of the batch to
+            // turn order, so a flood of new users cannot starve the backlog.
+            const firsts = this.db.sql
+                .exec<Row>(
+                    `${select} AND first_sighting = 1 ORDER BY selection_turn, did LIMIT ?`,
                     nowMs,
-                    bounded
+                    bounded - Math.floor(bounded / 4)
                 )
                 .toArray()
+            const rest = this.db.sql
+                .exec<Row>(
+                    `${select} AND did NOT IN (SELECT value FROM json_each(?)) ORDER BY selection_turn, did LIMIT ?`,
+                    nowMs,
+                    JSON.stringify(firsts.map((r) => r.did)),
+                    bounded - firsts.length
+                )
+                .toArray()
+            const rows = [...firsts, ...rest]
             const result = rows.map((r) => ({
                 did: r.did,
                 rev: r.rev,
@@ -4677,8 +4703,13 @@ export class MonitorIngest
         }
     }
 
-    /** One bounded declaration dispatch with its own cooldown and progress accounting. */
-    private async settleDeclarationBatch(slice?: DisposeSlice): Promise<void> {
+    /**
+     * One bounded declaration dispatch with its own cooldown and progress
+     * accounting, then a D1 mirror of the DIDs it selected so their standing
+     * does not wait for the full mirror. Draws on `budget` when the caller
+     * shares one.
+     */
+    private async settleDeclarationBatch(slice?: DisposeSlice, budget?: StatementBudget): Promise<void> {
         const now = Date.now()
         if (this.cooldownUntilSync("declaration") > now) return
 
@@ -4718,6 +4749,17 @@ export class MonitorIngest
         const cutShort = slice !== undefined && slice.allowance(1) === 0
         if (pending.due && before === after && !cutShort) this.recordCooldownSync("declaration", Date.now())
         else this.clearCooldownSync("declaration")
+        if (selectedDids.length === 0) return
+        const mirrorBudget = budget ?? statementBudget(selectedDids.length * MIRROR_STATEMENTS_PER_DID)
+        try {
+            await mirrorGraph(
+                this.graphDeps(mirrorBudget).deps,
+                Math.min(selectedDids.length, Math.floor(mirrorBudget.remaining / MIRROR_STATEMENTS_PER_DID)),
+                selectedDids
+            )
+        } catch (err) {
+            console.error("monitor: settle mirror failed", errorKind(err))
+        }
     }
 
     private settleBatch(): number {
@@ -5988,7 +6030,7 @@ export class MonitorIngest
                 console.error("monitor: evidence refresh sweep failed", errorKind(err))
             }
             try {
-                await this.settleDeclarationBatch(this.stepSlice())
+                await this.settleDeclarationBatch(this.stepSlice(), budget)
             } catch (err) {
                 console.error("monitor: settle failed", errorKind(err))
             }
