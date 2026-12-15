@@ -254,6 +254,15 @@ describe("drainOwedDisposals", () => {
         expect(w.attempts).toEqual(["s1", "s2"])
     })
 
+    it("rowless owed DIDs share a capped slice by their singleton deletes", async () => {
+        const w = world()
+        for (const did of ["did:plc:a", "did:plc:b", "did:plc:c"]) w.owed.set(did, 1)
+        const d = deps(w)
+        d.secondaries = [{ collection: "single", rkey: "s1" }, { collection: "single", rkey: "s2" }] as never
+        expect(await drainOwedDisposals(d, slice(4), 10, 5)).toBe(2)
+        expect([...w.owed.keys()]).toEqual(["did:plc:c"])
+    })
+
     it("stops starting DIDs once the slice is spent", async () => {
         const w = world()
         w.add("did:plc:a", 3)
@@ -322,6 +331,17 @@ describe("applyInterestTransitions under a dispose slice", () => {
         t.w.add("did:plc:c", 1, "c")
         expect(await applyInterestTransitions(t.deps, 10, slice(100, 10, () => 99))).toBe(0)
         expect(t.w.attempts).toEqual(["a0000"])
+    })
+
+    it("rowless leaves share a capped slice by their tails", async () => {
+        const t = interestWorld([
+            { did: "did:plc:a", change: "leave", epoch: 1 },
+            { did: "did:plc:b", change: "leave", epoch: 1 },
+            { did: "did:plc:c", change: "leave", epoch: 1 },
+        ])
+        t.deps.secondaries = [{ collection: "single", rkey: "s1" }] as never
+        expect(await applyInterestTransitions(t.deps, 10, slice(4))).toBe(2)
+        expect(t.queue.map((q) => q.did)).toEqual(["did:plc:c"])
     })
 
     it("a leave whose tail does not fit the slice stays queued and finishes on the next call", async () => {

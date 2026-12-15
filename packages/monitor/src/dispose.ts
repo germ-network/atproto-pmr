@@ -120,8 +120,8 @@ export async function drainOwedDisposals(
                 if ((await deps.index.secondaryRevOf(ref)) === null) orphans.push(ref)
             }
             if (slice.allowance(orphans.length) < orphans.length) break
-            for (const ref of orphans) await deps.snapshot.deleteSecondary(ref)
             slice.spend(orphans.length)
+            for (const ref of orphans) await deps.snapshot.deleteSecondary(ref)
             await deps.owed.completeDisposal(did)
             completed += 1
         } catch {}
