@@ -260,6 +260,8 @@ const OWNER_RECONCILE_BATCH = 200
 const LISTING_PAGES_PER_ALARM = 200
 /** `listRecords` listings (mutual, and at most one paged owner per pass) in progress at once. */
 const LISTRECORDS_IN_PROGRESS = 100
+/** Records per `listRecords` page, as the listing counts pages. */
+const LISTING_PAGE_SIZE = 100
 /** `listRecords` pages a first-owner pass takes. */
 const FIRST_LISTING_PAGES = 20
 /** Owner repos one maintenance alarm's first-owner pass fetches. */
@@ -3487,6 +3489,28 @@ export class MonitorIngest
         return `AND l.owner_listed_at IS NULL AND ${owns} `
     }
 
+    /**
+     * Whether a first owner is deep in a paged fetch, past the page count its
+     * collection's cap implies. A source that never ends its pages would
+     * otherwise keep the prompt chain going; maintenance continues the listing.
+     */
+    private firstListingPastChainBound(): boolean {
+        const pages = (max: number) => Math.ceil(max / LISTING_PAGE_SIZE)
+        return (
+            this.db.sql
+                .exec(
+                    "SELECT 1 FROM listings l JOIN listing_requeue q ON q.did = l.did " +
+                        "WHERE l.progress_kind = 'owner-paged' AND l.progress_pages > " +
+                        "CASE WHEN COALESCE(l.progress_collection, 'follow') = 'follow' THEN ?1 ELSE ?2 END " +
+                        this.firstOwnerSql() +
+                        "LIMIT 1",
+                    pages(this.envInt(this.env.MAX_FOLLOWS, 20_000)),
+                    pages(this.envInt(this.env.MAX_BLOCKS, 20_000))
+                )
+                .toArray().length > 0
+        )
+    }
+
     async inProgressCounts(firstOwnerOnly = false): Promise<Record<ListingKind, number>> {
         const counts: Record<ListingKind, number> = { "owner-repo": 0, "owner-paged": 0, mutual: 0 }
         const rows = this.db.sql
@@ -4536,7 +4560,9 @@ export class MonitorIngest
      * List and serve the owner a flip just made, if one is waiting. The key is
      * cleared before the run, so a flip during it keeps its own wake; an owner
      * served here, or one still draining or just switched to pages, asks for
-     * another pass; it ends at the first pass that does neither.
+     * another pass; it ends at the first pass that does neither. A first owner
+     * more than a collection's cap of pages into a paged fetch stops the chain
+     * instead, so a source that never ends its pages is left to maintenance.
      */
     private async listFirstOwnersPrompt(): Promise<void> {
         if (this.firstListingAt() === 0) return
@@ -4549,7 +4575,9 @@ export class MonitorIngest
                 this.listingDeps(edges, budget),
                 this.firstOwnerListingConfig(FIRST_LISTING_REPOS_PROMPT)
             )
-            progressed = outcomes.some((o) => o === "in-progress" || o === "switched-to-paged")
+            progressed =
+                outcomes.includes("switched-to-paged") ||
+                (outcomes.includes("in-progress") && !this.firstListingPastChainBound())
         } catch (err) {
             console.error("monitor: first-owner listing failed", errorKind(err))
         }

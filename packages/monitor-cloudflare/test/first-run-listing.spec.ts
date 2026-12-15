@@ -475,7 +475,7 @@ describe("first-owner pass — prompt wake", () => {
         })
     })
 
-    it("an owner behind a large first listing is served once it finishes", async () => {
+    it("an owner with a large first listing is served once the chained passes finish", async () => {
         const s = registeredStub("fr")
         await inObj(s, async (obj) => {
             await obj.register(NEW)
@@ -494,6 +494,40 @@ describe("first-owner pass — prompt wake", () => {
             stubNet(obj, { repos: { [NEW]: new RepoCollectionError("byte-cap-exceeded", "big") }, lists: { [NEW]: entriesOf(3) } })
             await promptPass(obj)
             expect(listingRow(obj, NEW)?.paged).toBe(1)
+            expect(firstListingAt(obj)).toBeDefined()
+        })
+    })
+
+    const pagedFirstListing = (obj: MonitorIngest) =>
+        stubNet(obj, {
+            repos: { [NEW]: new RepoCollectionError("byte-cap-exceeded", "big") },
+            lists: { [NEW]: entriesOf(30) },
+            pageSize: 1,
+        })
+
+    it("a paged first listing past its follow bound leaves the rest to maintenance", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            setEnv(obj, { MAX_FOLLOWS: "1000" })
+            await obj.register(NEW)
+            pagedFirstListing(obj)
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.paged).toBe(1)
+            expect(firstListingAt(obj)).toBeDefined()
+            await promptPass(obj)
+            expect(Number(listingRow(obj, NEW)?.progress_pages)).toBeGreaterThan(10)
+            expect(firstListingAt(obj)).toBeUndefined()
+        })
+    })
+
+    it("a paged first listing within its bound requests another pass", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            pagedFirstListing(obj)
+            await promptPass(obj)
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.progress_kind).toBeTruthy()
             expect(firstListingAt(obj)).toBeDefined()
         })
     })
