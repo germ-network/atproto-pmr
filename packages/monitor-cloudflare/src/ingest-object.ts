@@ -4245,12 +4245,7 @@ export class MonitorIngest
         await this.listFirstOwnersPrompt(budget)
     }
 
-    /**
-     * The graph mirror, edge-log flush, re-count drain and the daily
-     * reconciles, sharing one D1 statement budget. Each runs
-     * alone: a D1 outage costs neither the other steps nor the alarm's
-     * re-arm.
-     */
+    /** A failed checkpoint costs neither the later steps nor the alarm's re-arm. */
     private async safeCheckpoint(budget: StatementBudget): Promise<void> {
         try {
             await this.promptCheckpoint(budget)
@@ -4259,6 +4254,12 @@ export class MonitorIngest
         }
     }
 
+    /**
+     * The graph mirror, edge-log flush, re-count drain and the daily
+     * reconciles, sharing one D1 statement budget. Each runs
+     * alone: a D1 outage costs neither the other steps nor the alarm's
+     * re-arm.
+     */
     private async runGraphSteps(budget: StatementBudget = this.maintenanceBudget()): Promise<void> {
         const { edges, deps } = this.graphDeps(budget)
         const blocks = d1BlockEdgeWriter(this.env.graph!, budget)
@@ -4698,7 +4699,7 @@ export class MonitorIngest
             .sort()
             .join("|")
         const pending = this.pendingStateSync(Date.now())
-        // Rows the slice never reached are untouched, so equal state is not a stall.
+        // A spent slice may have left rows unvisited, so unchanged state is not proof of a stall.
         const cutShort = slice !== undefined && slice.allowance(1) === 0
         if (pending.due && before === after && !cutShort) this.recordCooldownSync("declaration", Date.now())
         else this.clearCooldownSync("declaration")
@@ -5808,11 +5809,11 @@ export class MonitorIngest
         }
         this.warnIfMaintenanceOverdue(now)
         let graphStepsMs: number | null = null
-        const budget = this.maintenanceBudget()
         try {
             if (this.socket === null) await this.connect()
         } finally {
           try {
+            const budget = this.maintenanceBudget()
             try {
                 await this.connectPlc()
             } catch (err) {

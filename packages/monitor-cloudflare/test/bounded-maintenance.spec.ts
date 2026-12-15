@@ -106,6 +106,9 @@ describe("bounded maintenance", () => {
                 throw new Error("head down")
             }) as never
             trace(obj, "windowMembers", calls, () => "seal")
+            hooks(obj).promptCheckpoint = async () => {
+                throw new Error("checkpoint down")
+            }
             const width = 600_000
             await kvSnapshotStore(testEnv).putDigestMarker({
                 sealedThrough: Math.floor(Date.now() / width) * width - 3 * width,
@@ -118,6 +121,7 @@ describe("bounded maintenance", () => {
         expect(order[0]).toBe(`declaration:${A}`)
         expect(order.indexOf("seal")).toBeGreaterThan(order.indexOf(`refresh:${A}`))
         expect(order).toContain("seal")
+        expect(order).toContain(`refresh:${A}`)
     })
 
     it("a declaration settle cut short by its slice after a row that left the pending row unchanged does not start the declaration cooldown", async () => {
@@ -167,6 +171,7 @@ describe("bounded maintenance", () => {
             { during: "strayOwnBlockProofs", before: "dueRefresh" },
         ]
         for (const [i, flip] of flips.entries()) {
+            await clearGraph()
             const s = registeredStub(`bm-flip${i}`)
             const calls: string[] = []
             await inObj(s, async (obj) => {
@@ -213,6 +218,8 @@ describe("bounded maintenance", () => {
             const wake = meta(obj, "first_listing_at")
             expect(wake).toBeDefined()
             await hooks(obj).promptCheckpoint(statementBudget(1))
+            expect(meta(obj, "first_listing_at")).toBe(wake)
+            await hooks(obj).promptCheckpoint(statementBudget(priv(obj).listingReserve() + 9))
             expect(meta(obj, "first_listing_at")).toBe(wake)
             expect(net.repoFetches).toEqual([])
             await hooks(obj).promptCheckpoint(statementBudget(1000))
