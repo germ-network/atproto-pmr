@@ -6,13 +6,106 @@
  * completes is mirrored to D1 in the pass that completed it. The served gate
  * stays truthful: an owner is never served before its first listing completes.
  */
-import { describe, it } from "vitest"
+import { beforeEach, describe, expect, it } from "vitest"
+import { statementBudget } from "../src/follow-edge-store"
+import { d1FollowEdgeWriter } from "../src/follow-edge-store"
+import type { MonitorIngest } from "../src/ingest-object"
+import {
+    clearGraph,
+    db,
+    entriesOf,
+    everyoneStub,
+    inObj,
+    priv,
+    queuedDids,
+    registeredStub,
+    sql,
+    step,
+    stubNet,
+} from "./listing-harness"
+
+beforeEach(clearGraph)
+
+const NEW = "did:plc:newowner"
+
+/** One pass over first owner listings only, as the maintenance alarm runs it. */
+const firstOwnerStep = (obj: MonitorIngest, repos = 2) =>
+    step(obj, { config: priv(obj).firstOwnerListingConfig(repos) })
+
+/** A queued member that is not an owner, as a backlog entry. */
+const seedMember = (obj: MonitorIngest, did: string, queuedAt: number) => {
+    sql(obj, "INSERT INTO interest (did, member) VALUES (?, 1)", did)
+    sql(obj, "INSERT INTO listing_requeue (did, queued_at) VALUES (?, ?)", did, queuedAt)
+}
+
+/** An owner repo listing in progress for a DID whose first listing already completed. */
+const seedInProgressOwner = (obj: MonitorIngest, did: string, gen: number) => {
+    sql(obj, "INSERT INTO interest (did, member, registered) VALUES (?, 1, 1)", did)
+    sql(
+        obj,
+        "INSERT INTO listings (did, listed_at, owner_listed_at, progress_kind, progress_gen, progress_phase, " +
+            "progress_collection, progress_began_at) VALUES (?, 1, 1, 'owner-repo', ?, 'fetch', 'follow', 1)",
+        did,
+        gen
+    )
+    sql(obj, "INSERT INTO listing_requeue (did, queued_at) VALUES (?, 1)", did)
+}
 
 describe("first-owner pass", () => {
-    it.todo("the first-owner pass lists only first owner listings")
-    it.todo("the first-owner pass begins a first listing while the shared owner-repo slots are full")
-    it.todo("an owner whose first listing completed is not a first owner listing")
-    it.todo("under the everyone policy a held DID with no completed owner listing is a first owner listing")
+    it("the first-owner pass lists only first owner listings", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            for (let i = 0; i < 300; i++) seedMember(obj, `did:plc:m${i}`, i + 1)
+            for (let i = 0; i < 3; i++) seedInProgressOwner(obj, `did:plc:p${i}`, 10 + i)
+            await obj.register(NEW)
+            const net = stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
+            expect(await firstOwnerStep(obj)).toEqual(["listed"])
+            expect(net.repoFetches).toEqual([NEW])
+            expect(net.pages).toEqual([])
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+            expect(queuedDids(obj)).toHaveLength(303)
+        })
+    })
+
+    it("the first-owner pass begins a first listing while the shared owner-repo slots are full", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            for (let i = 0; i < 4; i++) seedInProgressOwner(obj, `did:plc:p${i}`, 10 + i)
+            await obj.register(NEW)
+            const net = stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
+            expect(await firstOwnerStep(obj, 1)).toEqual(["listed"])
+            expect(net.repoFetches).toEqual([NEW])
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+        })
+    })
+
+    it("an owner whose first listing completed is not a first owner listing", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            expect((await obj.dueListings(Date.now(), 10, true)).map((l) => l.did)).toEqual([NEW])
+            stubNet(obj, { repos: { [NEW]: entriesOf(1) } })
+            await firstOwnerStep(obj)
+            await obj.queueListing(NEW, Date.now() + 1, "stale")
+            expect((await obj.dueListings(Date.now(), 10)).map((l) => l.did)).toEqual([NEW])
+            expect(await obj.dueListings(Date.now(), 10, true)).toEqual([])
+            expect(await obj.inProgressCounts(true)).toEqual({ "owner-repo": 0, "owner-paged": 0, mutual: 0 })
+        })
+    })
+
+    it("under the everyone policy a held DID with no completed owner listing is a first owner listing", async () => {
+        const s = everyoneStub("fr")
+        await inObj(s, async (obj) => {
+            sql(obj, "INSERT INTO holder_state (did, state) VALUES (?, 'held')", NEW)
+            sql(obj, "INSERT INTO interest (did, member) VALUES (?, 1)", NEW)
+            sql(obj, "INSERT INTO listing_requeue (did, queued_at) VALUES (?, 1)", NEW)
+            seedMember(obj, "did:plc:other", 2)
+            expect((await obj.dueListings(Date.now(), 10, true)).map((l) => l.did)).toEqual([NEW])
+            stubNet(obj, { repos: { [NEW]: entriesOf(1) } })
+            expect(await firstOwnerStep(obj)).toEqual(["listed"])
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+        })
+    })
 })
 
 describe("newly served owners — mirror", () => {

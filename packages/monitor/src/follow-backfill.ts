@@ -594,8 +594,8 @@ export async function runListings(
 ): Promise<ListingOutcome[]> {
     const reserveStart = deps.budget.remaining
     const dueLimit = 2 * (config.repos + config.listRecordsInProgress)
-    const due = await deps.listings.dueListings(deps.nowMs(), dueLimit)
-    const counts = { ...(await deps.listings.inProgressCounts()) }
+    const due = await deps.listings.dueListings(deps.nowMs(), dueLimit, config.firstOwnerOnly)
+    const counts = { ...(await deps.listings.inProgressCounts(config.firstOwnerOnly)) }
     const outcomes: ListingOutcome[] = []
     const index = new Map<string, number>()
     const record = (did: string, outcome: ListingOutcome): void => {
@@ -674,7 +674,7 @@ export async function runListings(
     }
 
     if (drained.length > 0 && config.statementReserve - (reserveStart - deps.budget.remaining) > 0) {
-        const again = await deps.listings.dueListings(deps.nowMs(), dueLimit)
+        const again = await deps.listings.dueListings(deps.nowMs(), dueLimit, config.firstOwnerOnly)
         for (const listing of again) {
             if (!drained.includes(listing.did)) continue
             if (listing.inProgress?.phase !== "drain") continue

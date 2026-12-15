@@ -85,6 +85,7 @@ type Priv = {
         tally?: unknown
     ): FollowBackfillDeps
     listingConfig(): FollowBackfillConfig
+    firstOwnerListingConfig(repos: number): FollowBackfillConfig
     runGraphSteps(): Promise<void>
     seedListings(): void
     requeueOnGap(nowMs: number): void

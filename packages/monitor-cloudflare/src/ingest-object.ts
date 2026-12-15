@@ -258,8 +258,14 @@ const RECOUNT_DRAIN_BATCH = 1000
 const OWNER_RECONCILE_BATCH = 200
 /** `listRecords` pages all listings together take per alarm. */
 const LISTING_PAGES_PER_ALARM = 200
-/** `listRecords` listings (mutual, and at most one paged owner) in progress at once. */
+/** `listRecords` listings (mutual, and at most one paged owner per pass) in progress at once. */
 const LISTRECORDS_IN_PROGRESS = 100
+/** `listRecords` pages a first-owner pass takes. */
+const FIRST_LISTING_PAGES = 20
+/** Owner repos one maintenance alarm's first-owner pass fetches. */
+const FIRST_LISTING_REPOS_MAINTENANCE = 2
+/** Owner repos one prompt pass fetches: it runs ahead of key drain and settle, so it is kept to one. */
+const FIRST_LISTING_REPOS_PROMPT = 1
 /** Stale listings queued per alarm, counting what is already due. */
 const STALE_RELIST_PER_ALARM = 200
 /** Consecutive getRepo timeouts after which an owner is listed by pages; for a `listRecords` listing, fetch failures after which it is unlistable. */
@@ -3440,6 +3446,7 @@ export class MonitorIngest
                     "l.progress_began_at, l.progress_pages " +
                     "FROM listing_requeue q LEFT JOIN listings l ON l.did = q.did " +
                     "WHERE q.unlistable = 0 AND q.not_before <= ?1 " +
+                    (firstOwnerOnly ? this.firstOwnerSql() : "") +
                     "ORDER BY l.progress_kind IS NULL, q.low_priority, " +
                     "COALESCE(l.progress_began_at, q.queued_at), q.queued_at, q.did LIMIT ?2",
                 nowMs,
@@ -3447,6 +3454,15 @@ export class MonitorIngest
             )
             .toArray()
             .map(queuedListing)
+    }
+
+    /** Restricts a query over `listing_requeue q` and `listings l` to DIDs that own a graph by policy with no completed owner listing. */
+    private firstOwnerSql(): string {
+        const owns =
+            this.interestPolicy() === "registered"
+                ? "EXISTS (SELECT 1 FROM interest i WHERE i.did = q.did AND i.registered = 1)"
+                : "EXISTS (SELECT 1 FROM holder_state h WHERE h.did = q.did AND h.state = 'held')"
+        return `AND l.owner_listed_at IS NULL AND ${owns} `
     }
 
     async inProgressCounts(firstOwnerOnly = false): Promise<Record<ListingKind, number>> {
@@ -3457,6 +3473,7 @@ export class MonitorIngest
                     "JOIN listing_requeue q ON q.did = l.did " +
                     "WHERE l.progress_kind IS NOT NULL AND q.unlistable = 0 " +
                     "AND (q.not_before <= ?1 OR EXISTS (SELECT 1 FROM listing_stage s WHERE s.did = l.did)) " +
+                    (firstOwnerOnly ? this.firstOwnerSql() : "") +
                     "GROUP BY l.progress_kind",
                 Date.now()
             )
@@ -4205,6 +4222,17 @@ export class MonitorIngest
             retryBaseMs: LISTING_RETRY_BASE_MS,
             retryMaxMs: LISTING_RETRY_MAX_MS,
             permanentFailuresBeforeUnlistable: FOLLOW_UNLISTABLE_AFTER,
+        }
+    }
+
+    /** A pass over first owner listings only, on slots of its own. */
+    private firstOwnerListingConfig(repos: number): FollowBackfillConfig {
+        return {
+            ...this.listingConfig(),
+            repos,
+            listRecordsInProgress: 1,
+            pagesPerAlarm: FIRST_LISTING_PAGES,
+            firstOwnerOnly: true,
         }
     }
 
