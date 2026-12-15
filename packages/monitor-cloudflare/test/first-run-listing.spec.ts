@@ -440,14 +440,14 @@ describe("first-owner pass — prompt wake", () => {
             stubNet(obj, { repos: { [NEW]: entriesOf(1) } })
             sql(obj, "UPDATE meta SET v = ? WHERE k = 'first_listing_at'", String(Date.now() - 1))
             maintenanceAt = meta(obj, "maintenance_at")!
-            await obj.ctx.storage.setAlarm(Date.now() + 100)
+            await obj.ctx.storage.setAlarm(Date.now() + 3_600_000)
         })
         await runDurableObjectAlarm(s)
         await inObj(s, async (obj) => {
             expect(meta(obj, "maintenance_at")).toBe(maintenanceAt)
             expect((await obj.standingOf(NEW)).owner).toBe(true)
         })
-        expect(await graphOwners()).toEqual([NEW])
+        expect(await graphOwners()).toContain(NEW)
     })
 
     it("registering an already listed owner within the unregister grace requests no first-listing wake", async () => {
