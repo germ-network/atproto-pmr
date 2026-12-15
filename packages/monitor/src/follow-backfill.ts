@@ -174,8 +174,10 @@ export interface ListingIndex {
      * first), then queued ones, `stale` re-lists after every other reason.
      * Whether a queued one may begin is `runListings`' call, against
      * `inProgressCounts`. An `unlistable` DID is never due.
+     * `firstOwnerOnly`: only DIDs that own a graph whose owner listing has
+     * never completed.
      */
-    dueListings(nowMs: number, limit: number): Promise<QueuedListing[]>
+    dueListings(nowMs: number, limit: number, firstOwnerOnly?: boolean): Promise<QueuedListing[]>
     /**
      * Listings in progress by kind that hold a slot: due ones, and deferred
      * ones that hold staged rows. A deferred listing with nothing staged
@@ -183,7 +185,8 @@ export interface ListingIndex {
      * only after a successful fetch, so a deferred holder is waiting on a
      * D1 failure, not on its DID.
      */
-    inProgressCounts(): Promise<Record<ListingKind, number>>
+    /** `firstOwnerOnly`: count only first owner listings' slots. */
+    inProgressCounts(firstOwnerOnly?: boolean): Promise<Record<ListingKind, number>>
     /** Queued listings due now and not in progress (the stale re-queue tops this up). */
     dueQueuedCount(nowMs: number): Promise<number>
     /**
@@ -416,6 +419,11 @@ export interface FollowBackfillConfig {
     retryMaxMs: number
     /** Consecutive permanent-class failures after which a DID is `unlistable`. */
     permanentFailuresBeforeUnlistable: number
+    /**
+     * Take only first owner listings and count only their slots, so a new
+     * owner is listed without waiting behind the queue or the shared caps.
+     */
+    firstOwnerOnly?: boolean
 }
 
 export type ListingOutcome =

@@ -3327,7 +3327,7 @@ export class MonitorIngest
     // gap re-queue was done for.
 
     /** Scans `listing_requeue` (a queue of at most a few hundred due rows beside the idle ones), so it is not indexed. */
-    async dueListings(nowMs: number, limit: number): Promise<QueuedListing[]> {
+    async dueListings(nowMs: number, limit: number, firstOwnerOnly = false): Promise<QueuedListing[]> {
         return this.db.sql
             .exec<QueueSqlRow>(
                 "SELECT q.did AS did, q.attempts, q.not_before, q.timeouts, q.permanent_failures, " +
@@ -3345,7 +3345,7 @@ export class MonitorIngest
             .map(queuedListing)
     }
 
-    async inProgressCounts(): Promise<Record<ListingKind, number>> {
+    async inProgressCounts(firstOwnerOnly = false): Promise<Record<ListingKind, number>> {
         const counts: Record<ListingKind, number> = { "owner-repo": 0, "owner-paged": 0, mutual: 0 }
         const rows = this.db.sql
             .exec<{ kind: ListingKind; n: number }>(
@@ -3920,7 +3920,7 @@ export class MonitorIngest
      * Scans every DID in `interest`, `holder_state` and `graph_mirrored` on
      * each call: the same order of rows as the refresh scan, once per alarm.
      */
-    async dueMirror(limit: number): Promise<GraphMirrorTransition[]> {
+    async dueMirror(limit: number, only?: readonly string[]): Promise<GraphMirrorTransition[]> {
         const rows = this.db.sql
             .exec<MirrorSqlRow & PriorSqlRow>(
                 "SELECT s.*, m.did AS m_did, m.owner AS m_owner, m.holder AS m_holder, " +

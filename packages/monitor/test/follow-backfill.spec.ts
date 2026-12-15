@@ -1213,6 +1213,10 @@ describe("follow listings", () => {
     })
 })
 
+describe("follow listings — first owners only", () => {
+    it.todo("a first-owner run asks the index for first-owner listings and counts only their slots")
+})
+
 describe("follow stream gap", () => {
     const LOOKBACK = 36 * 3_600_000
 

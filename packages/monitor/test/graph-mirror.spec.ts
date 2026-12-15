@@ -50,4 +50,7 @@ describe("mirrorGraph listings", () => {
         ])
         expect(await mirrorGraph({ ...deps, listings: undefined }, 10)).toBe(1)
     })
+
+    it.todo("a pass restricted to DIDs asks the index for only those DIDs")
+    it.todo("a pass restricted to no DIDs mirrors nothing")
 })
