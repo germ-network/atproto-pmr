@@ -1550,6 +1550,15 @@ export class MonitorIngest
             this.db.sql.exec("UPDATE listings SET owner_listed_at = NULL WHERE did = ?", did)
         }
         if (want) this.queueListingSync(did, atMs, "ownership")
+        if (owns) this.requestFirstListingSync(Date.now())
+    }
+
+    /** Wake a prompt pass to list a new owner; an earlier request stands. Never `now`, so a manual alarm still runs maintenance. */
+    private requestFirstListingSync(nowMs: number): void {
+        const requested = nowMs + this.promptWakeDelayMs()
+        const prior = Number(this.metaOf("first_listing_at"))
+        const next = Number.isFinite(prior) && prior > 0 ? Math.min(prior, requested) : requested
+        if (next !== prior) this.setMeta("first_listing_at", String(next))
     }
 
     /** Ownership of a graph by policy: registered under `registered`, held under `everyone`. */
@@ -2560,6 +2569,7 @@ export class MonitorIngest
             )
             this.setRegisteredSync(did, true, nowMs)
         })
+        await this.requestPromptWakeBestEffort()
     }
 
     /**
@@ -4153,23 +4163,20 @@ export class MonitorIngest
      */
     private async runGraphSteps(): Promise<void> {
         const budget = statementBudget(this.envInt(this.env.GRAPH_STATEMENT_BUDGET, 1000))
-        const edges = summaryInputTracking(
-            d1FollowEdgeWriter(this.env.graph!, budget),
-            (change) => this.reportSummaryInputs(change),
-            (owners) => this.onRequestReleaseOwners(owners)
-        )
+        const { edges, deps } = this.graphDeps(budget)
         const blocks = d1BlockEdgeWriter(this.env.graph!, budget)
-        const deps = { index: this, listings: this, edges, nowMs: () => Date.now(), budget }
         const owners = { edges, interest: this, nowMs: deps.nowMs }
         const reserve = this.listingReserve()
         for (const [name, step] of [
             [
                 "first-owner listings",
-                () =>
-                    runListings(
+                () => {
+                    this.setMeta("first_listing_at", null)
+                    return runListings(
                         this.listingDeps(edges, budget),
                         this.firstOwnerListingConfig(FIRST_LISTING_REPOS_MAINTENANCE)
-                    ),
+                    )
+                },
             ],
             [
                 "graph mirror",
@@ -4221,17 +4228,26 @@ export class MonitorIngest
         }
     }
 
-    /** Serve the owners whose first listing just completed, within what the budget leaves after the listing reserve. */
-    private async mirrorNewlyServed(deps: GraphMirrorDeps & { budget: StatementBudget }): Promise<void> {
-        const snapshot = [...this.newlyServed]
-        const limit = Math.min(
-            snapshot.length,
-            Math.floor((deps.budget.remaining - this.listingReserve()) / MIRROR_STATEMENTS_PER_DID)
+    private graphDeps(budget: StatementBudget) {
+        const edges = summaryInputTracking(
+            d1FollowEdgeWriter(this.env.graph!, budget),
+            (change) => this.reportSummaryInputs(change),
+            (owners) => this.onRequestReleaseOwners(owners)
         )
-        if (limit <= 0) return
-        const batch = snapshot.slice(0, limit)
+        return { edges, deps: { index: this, listings: this, edges, nowMs: () => Date.now(), budget } }
+    }
+
+    /** Serve the owners whose first listing just completed, as far as the budget allows; returns how many it sent. */
+    private async mirrorNewlyServed(deps: GraphMirrorDeps & { budget: StatementBudget }): Promise<number> {
+        const limit = Math.min(
+            this.newlyServed.size,
+            Math.floor(deps.budget.remaining / MIRROR_STATEMENTS_PER_DID)
+        )
+        if (limit <= 0) return 0
+        const batch = [...this.newlyServed].slice(0, limit)
         for (const did of batch) this.newlyServed.delete(did)
         await mirrorGraph(deps, limit, batch)
+        return batch.length
     }
 
     private listingReserve(): number {
@@ -4397,11 +4413,16 @@ export class MonitorIngest
                       ? 0
                       : Math.max(pending.earliest, declarationCooldown)
                 const keyAt = keysRemain ? Math.max(promptDeadline, keyCooldown) : 0
+                const firstAt = Number(this.metaOf("first_listing_at"))
+                const firstListingWake = Number.isFinite(firstAt) && firstAt > 0
+                    ? firstAt > now ? firstAt : now + this.promptWakeDelayMs()
+                    : 0
                 const maintenanceWake = maintenanceAt > now ? maintenanceAt : maintenanceAt > 0 ? now + this.promptWakeDelayMs() : 0
                 const candidates = [
                     maintenanceWake,
                     keyAt,
                     pendingAt,
+                    firstListingWake,
                     existingAlarm !== null && existingAlarm > now ? existingAlarm : 0,
                 ].filter((value) => value > 0)
                 if (candidates.length === 0) {
@@ -4490,11 +4511,37 @@ export class MonitorIngest
                 else this.clearCooldownSync("key")
             }
             await this.settleDeclarationBatch()
+            await this.listFirstOwnersPrompt()
         })().finally(async () => {
             this.alarmPass = null
             await this.reconcileAlarm()
         })
         return this.alarmPass
+    }
+
+    /**
+     * List and serve the owner a flip just made, if one is waiting. The key is
+     * cleared before the run, so a flip during it keeps its own wake; an owner
+     * served here asks for another pass, which ends at the first one that serves no one.
+     */
+    private async listFirstOwnersPrompt(): Promise<void> {
+        if (this.metaOf("first_listing_at") === undefined) return
+        this.setMeta("first_listing_at", null)
+        const budget = statementBudget(this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2)
+        const { edges, deps } = this.graphDeps(budget)
+        try {
+            await runListings(
+                this.listingDeps(edges, budget),
+                this.firstOwnerListingConfig(FIRST_LISTING_REPOS_PROMPT)
+            )
+        } catch (err) {
+            console.error("monitor: first-owner listing failed", errorKind(err))
+        }
+        try {
+            if ((await this.mirrorNewlyServed(deps)) > 0) this.requestFirstListingSync(Date.now())
+        } catch (err) {
+            console.error("monitor: first-owner mirror failed", errorKind(err))
+        }
     }
 
     /** One bounded declaration dispatch with its own cooldown and progress accounting. */
@@ -5629,7 +5676,9 @@ export class MonitorIngest
         const promptAt = Number(this.metaOf("prompt_at"))
         const maintenanceDue = Number.isFinite(maintenanceAt) && maintenanceAt > 0 && maintenanceAt <= now
         const promptDue = Number.isFinite(promptAt) && promptAt > 0 && promptAt <= now
-        if (!maintenanceDue && promptDue) {
+        const firstAt = Number(this.metaOf("first_listing_at"))
+        const firstListingDue = Number.isFinite(firstAt) && firstAt > 0 && firstAt <= now
+        if (!maintenanceDue && (promptDue || firstListingDue)) {
             await this.runPromptPass(now)
             return
         }

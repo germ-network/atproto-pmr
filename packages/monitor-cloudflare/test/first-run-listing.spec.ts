@@ -6,6 +6,7 @@
  * completes is mirrored to D1 in the pass that completed it. The served gate
  * stays truthful: an owner is never served before its first listing completes.
  */
+import { runDurableObjectAlarm } from "cloudflare:test"
 import { beforeEach, describe, expect, it } from "vitest"
 import { mirrorGraph } from "@germ-network/atproto-pmr-monitor"
 import { d1FollowEdgeWriter, statementBudget } from "../src/follow-edge-store"
@@ -16,6 +17,7 @@ import {
     clearGraph,
     db,
     followsOf,
+    meta,
     entriesOf,
     everyoneStub,
     inObj,
@@ -215,12 +217,149 @@ describe("first-owner pass — maintenance", () => {
 })
 
 describe("first-owner pass — prompt wake", () => {
-    it.todo("registering an owner requests a prompt wake, not the next maintenance alarm")
-    it.todo("a declaration that settles in a prompt pass is listed and served from D1 in the same pass")
-    it.todo("an alarm due only for a first listing runs the prompt pass, not maintenance")
-    it.todo("registering an already listed owner within the unregister grace requests no first-listing wake")
-    it.todo("a flip during a first-owner pass keeps its wake")
-    it.todo("a first-owner pass that throws still leaves keys drained and declarations settled")
-    it.todo("a prompt pass that serves an owner requests another")
-    it.todo("a prompt pass that serves no one requests none")
+    const SIGNING_KEY = "zQ3shXjHeiBuRCKmM3rH6dHDW95NPMPsQC2z1eK7cyJmnhqfw"
+    const firstListingAt = (obj: MonitorIngest) => meta(obj, "first_listing_at")
+    const promptPass = (obj: MonitorIngest) =>
+        (obj as unknown as { runPromptPass(nowMs: number): Promise<void> }).runPromptPass(Date.now())
+
+    /** Answers a declaration fetch and verification so `did` settles as held. */
+    const stubDeclarations = (obj: MonitorIngest) => {
+        const o = obj as unknown as Record<string, unknown>
+        o.fetchRecord = async () => ({ rev: "3m1", car: new Uint8Array([1]), source: "https://pds.invalid", signingKey: SIGNING_KEY })
+        o.fetchRecordAt = async () => ({ rev: "3m1", car: new Uint8Array([2]), source: "https://pds.invalid", signingKey: SIGNING_KEY })
+        o.verifyRecord = async (_did: string, record: { rev: string }) => ({
+            kind: "verified",
+            key: SIGNING_KEY,
+            rev: record.rev,
+            cid: "bafyreistub",
+        })
+        o.verifyRecordAt = o.verifyRecord
+    }
+
+    it("registering an owner requests a prompt wake, not the next maintenance alarm", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            const key = Number(firstListingAt(obj))
+            expect(key).toBeGreaterThan(Date.now() - 1_000)
+            const alarmAt = await obj.ctx.storage.getAlarm()
+            expect(alarmAt).not.toBeNull()
+            expect(alarmAt!).toBeLessThanOrEqual(key)
+            expect(alarmAt!).toBeLessThan(Number(meta(obj, "maintenance_at")))
+        })
+    })
+
+    it("a declaration that settles in a prompt pass is listed and served from D1 in the same pass", async () => {
+        const s = everyoneStub("fr")
+        await inObj(s, async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
+            await obj.owe(NEW, "3m1")
+            await promptPass(obj)
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+        })
+        expect(await graphOwners()).toEqual([NEW])
+        expect((await followsOf(NEW)).length).toBe(2)
+    })
+
+    it("an alarm due only for a first listing runs the prompt pass, not maintenance", async () => {
+        const s = registeredStub("fr")
+        let maintenanceAt = ""
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(1) } })
+            sql(obj, "UPDATE meta SET v = ? WHERE k = 'first_listing_at'", String(Date.now() - 1))
+            maintenanceAt = meta(obj, "maintenance_at")!
+            await obj.ctx.storage.setAlarm(Date.now() + 100)
+        })
+        await runDurableObjectAlarm(s)
+        await inObj(s, async (obj) => {
+            expect(meta(obj, "maintenance_at")).toBe(maintenanceAt)
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+        })
+        expect(await graphOwners()).toEqual([NEW])
+    })
+
+    it("registering an already listed owner within the unregister grace requests no first-listing wake", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(1) } })
+            await promptPass(obj)
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+            sql(obj, "DELETE FROM meta WHERE k = 'first_listing_at'")
+            await obj.unregister(NEW)
+            await obj.register(NEW)
+            expect(firstListingAt(obj)).toBeUndefined()
+        })
+    })
+
+    it("a flip during a first-owner pass keeps its wake", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, {
+                repos: {
+                    [NEW]: async () => {
+                        await obj.register(OTHER)
+                        throw new Error("getRepo failed")
+                    },
+                },
+            })
+            await promptPass(obj)
+            expect((await obj.standingOf(NEW)).owner).toBe(false)
+            expect(firstListingAt(obj)).toBeDefined()
+        })
+    })
+
+    it("a first-owner pass that throws still leaves keys drained and declarations settled", async () => {
+        const s = everyoneStub("fr")
+        await inObj(s, async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, {})
+            await obj.oweKeyUpdate("did:plc:keyed", { kind: "delete" })
+            await obj.owe(NEW, "3m1")
+            obj.dueListings = async () => {
+                throw new Error("index unavailable")
+            }
+            const error = console.error
+            console.error = () => {}
+            try {
+                await promptPass(obj)
+            } finally {
+                console.error = error
+            }
+            expect(await obj.dueKeyUpdates(10)).toEqual([])
+            expect(await obj.duePending(Date.now() + 10_000, 10)).toEqual([])
+            expect(sql(obj, "SELECT 1 FROM holder_state WHERE did = ?", NEW).toArray()).toHaveLength(1)
+        })
+    })
+
+    it("a prompt pass that serves an owner requests another", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            await obj.register(OTHER)
+            stubNet(obj, { repos: { [NEW]: entriesOf(1), [OTHER]: entriesOf(1) } })
+            await promptPass(obj)
+            const served = [(await obj.standingOf(NEW)).owner, (await obj.standingOf(OTHER)).owner]
+            expect(served.filter(Boolean)).toHaveLength(1)
+            expect(firstListingAt(obj)).toBeDefined()
+            await promptPass(obj)
+            expect((await obj.standingOf(NEW)).owner).toBe(true)
+            expect((await obj.standingOf(OTHER)).owner).toBe(true)
+            expect(await graphOwners()).toEqual([NEW, OTHER].sort())
+        })
+    })
+
+    it("a prompt pass that serves no one requests none", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: new Error("getRepo failed") } })
+            await promptPass(obj)
+            expect((await obj.standingOf(NEW)).owner).toBe(false)
+            expect(firstListingAt(obj)).toBeUndefined()
+        })
+    })
 })
