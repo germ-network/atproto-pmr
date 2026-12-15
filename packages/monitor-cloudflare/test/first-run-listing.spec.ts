@@ -190,6 +190,45 @@ describe("first-owner pass", () => {
 })
 
 describe("newly served owners — mirror", () => {
+    it("a targeted mirror that fails in a prompt pass is retried by the maintenance newly-served step", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(2) } })
+            const o = obj as unknown as { graphDeps(budget: unknown): { deps: { edges: object } } }
+            const graphDeps = o.graphDeps.bind(obj)
+            let failed = false
+            o.graphDeps = (budget) => {
+                const made = graphDeps(budget)
+                const edges = Object.create(made.deps.edges) as { mirror: () => Promise<unknown> }
+                const real = (made.deps.edges as typeof edges).mirror.bind(made.deps.edges)
+                edges.mirror = async (...a: unknown[]) => {
+                    if (!failed) {
+                        failed = true
+                        throw new Error("D1 unavailable")
+                    }
+                    return (real as (...x: unknown[]) => Promise<unknown>)(...a)
+                }
+                made.deps.edges = edges
+                return made
+            }
+            const error = console.error
+            console.error = () => {}
+            try {
+                await (obj as unknown as { runPromptPass(n: number): Promise<void> }).runPromptPass(Date.now())
+            } finally {
+                console.error = error
+            }
+            expect(failed).toBe(true)
+            expect(await graphOwners()).toEqual([])
+            sql(obj, "INSERT INTO meta (k, v) VALUES ('graph_reconcile_done', ?)", String(Date.now()))
+            const dueMirror = obj.dueMirror.bind(obj)
+            obj.dueMirror = async (limit, only) => (only === undefined ? [] : dueMirror(limit, only))
+            await priv(obj).runGraphSteps()
+            expect(await graphOwners()).toEqual([NEW])
+        })
+    })
+
     it("a targeted mirror sends only the named DIDs", async () => {
         const s = registeredStub("fr")
         await inObj(s, async (obj) => {
@@ -304,6 +343,26 @@ describe("first-owner pass — maintenance", () => {
             expect(listingRow(obj, NEW)?.owner_listed_at).toBeTruthy()
             expect(await graphOwners()).toEqual([])
             expect(meta(obj, "first_listing_at")).toBeDefined()
+        })
+    })
+
+    it("a maintenance alarm with large first owners still leaves the shared steps a budget", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await obj.register(NEW)
+            await obj.register(OTHER)
+            stubNet(obj, { repos: { [NEW]: entriesOf(6000), [OTHER]: entriesOf(6000) } })
+            const o = obj as unknown as { listingDeps(...a: unknown[]): { budget: { remaining: number } } }
+            const listingDeps = o.listingDeps.bind(obj)
+            const remaining: number[] = []
+            o.listingDeps = (...a) => {
+                const deps = listingDeps(...a)
+                remaining.push(deps.budget.remaining)
+                return deps
+            }
+            await priv(obj).runGraphSteps()
+            expect(remaining[0]).toBe(1000)
+            expect(remaining[1]).toBeGreaterThan(700)
         })
     })
 
@@ -473,6 +532,7 @@ describe("first-owner pass — prompt wake", () => {
             expect((await obj.standingOf(NEW)).owner).toBe(false)
             expect(firstListingAt(obj)).toBeDefined()
         })
+        expect(await graphOwners()).toEqual([])
     })
 
     it("an owner with a large first listing is served once the chained passes finish", async () => {
@@ -496,6 +556,7 @@ describe("first-owner pass — prompt wake", () => {
             expect(listingRow(obj, NEW)?.paged).toBe(1)
             expect(firstListingAt(obj)).toBeDefined()
         })
+        expect(await graphOwners()).toEqual([])
     })
 
     const pagedFirstListing = (obj: MonitorIngest) =>
@@ -526,6 +587,44 @@ describe("first-owner pass — prompt wake", () => {
             await obj.register(NEW)
             pagedFirstListing(obj)
             await promptPass(obj)
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.progress_kind).toBeTruthy()
+            expect(firstListingAt(obj)).toBeDefined()
+        })
+    })
+
+    it("a paged first listing past its block bound leaves the rest to maintenance", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            setEnv(obj, { MAX_BLOCKS: "1000" })
+            await obj.register(NEW)
+            stubNet(obj, {
+                repos: { [NEW]: new RepoCollectionError("byte-cap-exceeded", "big") },
+                lists: { [NEW]: [] },
+                blockLists: { [NEW]: entriesOf(30) },
+                pageSize: 1,
+            })
+            await promptPass(obj)
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.progress_collection).toBe("block")
+            expect(Number(listingRow(obj, NEW)?.progress_pages)).toBeGreaterThan(10)
+            expect(firstListingAt(obj)).toBeUndefined()
+        })
+    })
+
+    it("a deferred paged first listing past its bound does not stop another owner's chain", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            sql(obj, "INSERT INTO interest (did, member, registered) VALUES (?, 1, 1)", OTHER)
+            sql(
+                obj,
+                "INSERT INTO listings (did, paged, progress_kind, progress_gen, progress_phase, progress_collection, " +
+                    "progress_began_at, progress_pages) VALUES (?, 1, 'owner-paged', 7, 'fetch', 'follow', 1, 500)",
+                OTHER
+            )
+            sql(obj, "INSERT INTO listing_requeue (did, queued_at, not_before) VALUES (?, 1, ?)", OTHER, Date.now() + 3_600_000)
+            await obj.register(NEW)
+            stubNet(obj, { repos: { [NEW]: entriesOf(6000) } })
             await promptPass(obj)
             expect(listingRow(obj, NEW)?.progress_kind).toBeTruthy()
             expect(firstListingAt(obj)).toBeDefined()
