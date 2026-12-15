@@ -207,6 +207,17 @@ describe("drainOwedDisposals", () => {
         expect(w.calls).toEqual(["delete:orphan"])
     })
 
+    it("a DID whose snapshot delete fails does not hold up later owed DIDs", async () => {
+        const w = world({ failRkeys: new Set(["k0000"]) })
+        w.add("did:plc:a", 1)
+        w.add("did:plc:b", 2, "b")
+        w.owed.set("did:plc:a", 1)
+        w.owed.set("did:plc:b", 2)
+        expect(await drainOwedDisposals(deps(w), slice(100), 10, 5)).toBe(1)
+        expect(w.owed.has("did:plc:a")).toBe(true)
+        expect(w.owed.has("did:plc:b")).toBe(false)
+    })
+
     it("stops starting DIDs once the slice is spent", async () => {
         const w = world()
         w.add("did:plc:a", 3)

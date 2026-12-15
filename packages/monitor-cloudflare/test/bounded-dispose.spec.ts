@@ -260,6 +260,26 @@ describe("bounded dispose in the ingest object", () => {
         expect(await recordCount(stub, viaSecondary)).toBe(3 + 2)
     })
 
+    it("leaves and owed disposals share one slice per alarm", async () => {
+        const stub = everyoneStub()
+        const leaver = uniqDid()
+        const owedDid = uniqDid()
+        let owedKeys: string[] = []
+        await inObj(stub, async (obj) => {
+            oneChunkPerAlarm(obj)
+            await obj.complete(leaver, "3m1", 1_000, VERIFIED)
+            await obj.clearTransition(leaver, 1)
+            await seedBlocks(obj, leaver, CHUNK)
+            await obj.completeDeletion(leaver, 2_000, false)
+            owedKeys = await seedBlocks(obj, owedDid, CHUNK)
+            await obj.oweDisposal(owedDid, 1_000)
+            await arm(obj)
+        })
+        await alarm(stub)
+        expect(await recordCount(stub, leaver)).toBe(0)
+        expect(await liveKeys(owedKeys)).toBe(CHUNK)
+    })
+
     it("a leave forgets any owed disposal for the DID", async () => {
         const stub = everyoneStub()
         const did = uniqDid()
@@ -302,6 +322,32 @@ describe("maintenance status", () => {
         const after = await inObj(stub, (obj) => obj.ingestStatus())
         expect(after.maintenance.lastCompletedAtMs).toBeGreaterThanOrEqual(before)
         expect(after.maintenance).toMatchObject({ transitionsQueued: 0, disposalsOwed: 0 })
+    })
+
+    it("a transition re-queued for a DID keeps when it was first queued", async () => {
+        const stub = everyoneStub()
+        const did = uniqDid()
+        await inObj(stub, async (obj) => {
+            await obj.complete(did, "3m1", 1_000, VERIFIED)
+            expect((await obj.ingestStatus()).maintenance.oldestTransitionQueuedAtMs).not.toBeNull()
+            obj.db.sql.exec("UPDATE interest_transitions SET queued_at = 1234 WHERE did = ?", did)
+            await obj.completeDeletion(did, 2_000, false)
+            expect((await obj.ingestStatus()).maintenance.oldestTransitionQueuedAtMs).toBe(1234)
+        })
+    })
+
+    it("does not log a recently completed maintenance pass", async () => {
+        const stub = everyoneStub()
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+        await inObj(stub, async (obj) => {
+            obj.db.sql.exec(
+                "INSERT INTO meta (k, v) VALUES ('maintenance_completed_at', ?)",
+                String(Date.now() - 1000)
+            )
+            await arm(obj)
+        })
+        await alarm(stub)
+        expect(warn.mock.calls.filter((c) => c[0] === "monitor: maintenance overdue")).toEqual([])
     })
 
     it("logs an overdue maintenance pass at alarm start without naming a DID", async () => {
