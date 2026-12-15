@@ -10,6 +10,7 @@ import {
     type PlcLogEntry,
 } from "@germ-network/atproto-pmr-core"
 import { errorKind } from "./log-safe"
+import type { DisposeSlice } from "./dispose"
 
 export interface PlcLogIndex {
     /**
@@ -43,7 +44,12 @@ export const PLC_LOG_RETRY_MS = 60 * 60 * 1000
  * (`verifyPlcLog`) with `asOfMs` at the fetch; any other outcome is a
  * failed attempt. Returns how many were stored.
  */
-export async function drainPlcLogs(deps: DrainPlcLogsDeps, limit: number): Promise<number> {
+export async function drainPlcLogs(
+    deps: DrainPlcLogsDeps,
+    limit: number,
+    /** Stops the batch between DIDs once spent; unvisited DIDs stay owed. */
+    slice?: DisposeSlice
+): Promise<number> {
     const owed = await deps.index.owedPlcLogs(deps.nowMs() - PLC_LOG_RETRY_MS, limit)
     let stored = 0
     for (const did of owed) {

@@ -73,6 +73,9 @@ export interface MonitorEnv<TIngest extends MonitorIngest = MonitorIngest> {
     /** Interest transitions applied per alarm, default 64. */
     INTEREST_BATCH?: string
 
+    /** Wall-clock milliseconds per maintenance step (PLC logs, settles, refresh), default 5000. */
+    MAINTENANCE_STEP_SLICE_MS?: string
+
     /** Wall-clock milliseconds per alarm for disposing of left and gone DIDs' secondaries, default 5000. */
     DISPOSE_SLICE_MS?: string
 

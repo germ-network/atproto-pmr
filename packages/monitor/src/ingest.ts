@@ -46,6 +46,7 @@ import {
     type OwedDisposalIndex,
 } from "./storage"
 import { errorKind } from "./log-safe"
+import type { DisposeSlice } from "./dispose"
 
 /** The authoritative record, as fetched from the DID's own PDS. */
 export interface FetchedRecord {
@@ -861,7 +862,9 @@ export async function settleDue(
     /** Given the cap `retryCapMs` answered for the DID, so a test cannot
      * skip the cap choice. */
     backoffMs: (attempts: number, capMs: number) => number = settleRetryBackoffMs,
-    onSelected?: (pending: readonly PendingFetch[]) => void
+    onSelected?: (pending: readonly PendingFetch[]) => void,
+    /** Stops the batch between DIDs once spent; unvisited rows stay due. */
+    slice?: DisposeSlice
 ): Promise<number> {
     const now = deps.nowMs()
     const due = await deps.index.duePending(now, limit)

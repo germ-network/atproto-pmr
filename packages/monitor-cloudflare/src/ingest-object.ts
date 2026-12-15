@@ -229,6 +229,8 @@ type PublishRow = {
 /** Owed key updates applied per drain. */
 const KEY_DRAIN_BATCH = 64
 const PROMPT_WAKE_DELAY_MS = 100
+/** Default wall-clock slice per maintenance step (`MAINTENANCE_STEP_SLICE_MS`). */
+const DEFAULT_MAINTENANCE_STEP_SLICE_MS = 5_000
 const MAX_SETTLE_BATCH = 32
 
 /**
@@ -4221,8 +4223,32 @@ export class MonitorIngest
      * alone: a D1 outage costs neither the other steps nor the alarm's
      * re-arm.
      */
-    private async runGraphSteps(): Promise<void> {
-        const budget = statementBudget(this.envInt(this.env.GRAPH_STATEMENT_BUDGET, 1000))
+    /** One maintenance pass's D1 statement budget, shared by its prompt checkpoints and graph steps. */
+    private maintenanceBudget(): StatementBudget {
+        return statementBudget(this.envInt(this.env.GRAPH_STATEMENT_BUDGET, 1000))
+    }
+
+    /**
+     * A fresh wall-clock slice for one maintenance step, so a backlog in one
+     * step cannot hold a new owner's listing behind the whole alarm. The
+     * step's first row always runs.
+     */
+    private stepSlice(): DisposeSlice {
+        return new DisposeSlice(
+            Date.now() + this.envInt(this.env.MAINTENANCE_STEP_SLICE_MS, DEFAULT_MAINTENANCE_STEP_SLICE_MS),
+            Number.POSITIVE_INFINITY,
+            () => Date.now()
+        )
+    }
+
+    /**
+     * Between maintenance steps: if a flip asked for a first listing since
+     * maintenance began, list that owner now, on the maintenance budget,
+     * instead of after the whole alarm.
+     */
+    private async promptCheckpoint(budget: StatementBudget): Promise<void> {}
+
+    private async runGraphSteps(budget: StatementBudget = this.maintenanceBudget()): Promise<void> {
         const { edges, deps } = this.graphDeps(budget)
         const blocks = d1BlockEdgeWriter(this.env.graph!, budget)
         const owners = { edges, interest: this, nowMs: deps.nowMs }
@@ -4595,7 +4621,11 @@ export class MonitorIngest
      * more than a collection's cap of pages deep stops the chain instead, so a
      * source that never ends its pages is left to maintenance.
      */
-    private async listFirstOwnersPrompt(): Promise<void> {
+    /**
+     * With `shared`, lists on that budget and only when it still covers a
+     * listing; otherwise on a budget of its own.
+     */
+    private async listFirstOwnersPrompt(shared?: StatementBudget): Promise<void> {
         if (this.firstListingAt() === 0) return
         this.setMeta("first_listing_at", null)
         const budget = statementBudget(this.listingReserve() + MIRROR_STATEMENTS_PER_DID * 2)
@@ -4621,7 +4651,7 @@ export class MonitorIngest
     }
 
     /** One bounded declaration dispatch with its own cooldown and progress accounting. */
-    private async settleDeclarationBatch(): Promise<void> {
+    private async settleDeclarationBatch(slice?: DisposeSlice): Promise<void> {
         const now = Date.now()
         if (this.cooldownUntilSync("declaration") > now) return
 

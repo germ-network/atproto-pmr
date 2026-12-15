@@ -26,9 +26,9 @@ export const DEFAULT_DISPOSE_SLICE_MS = 5_000
 export const DEFAULT_DISPOSE_MAX_REFS = 200
 
 /**
- * One alarm's dispose budget, shared by every drain in it: a wall-clock
- * deadline and a cap on records. The first chunk always runs, so a drain
- * progresses however slow the store is.
+ * A wall-clock deadline and a cap on units of work: one alarm's dispose
+ * budget, shared by every drain in it, or one maintenance step's rows. The
+ * first unit always runs, so a drain progresses however slow its source is.
  */
 export class DisposeSlice {
     private spent = 0

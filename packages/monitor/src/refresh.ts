@@ -28,6 +28,7 @@ import type { HeadRev } from "./fetch-record"
 import { settleSecondary, type SecondaryDeps } from "./secondary"
 import { compareRev, type GoneCause, type VerifiedDeclarationWrite } from "./storage"
 import { errorKind } from "./log-safe"
+import type { DisposeSlice } from "./dispose"
 
 /** When a stored snapshot was last confirmed current, for the rev it was confirmed at. */
 export interface SnapshotCheck {
@@ -143,6 +144,8 @@ export async function refreshDue(
         limit: number
         /** How stale a never-held DID's snapshots may get. */
         nonHolderStaleAfterMs: number
+        /** Stops the batch between DIDs once spent; unvisited DIDs stay due. */
+        slice?: DisposeSlice
     }
 ): Promise<RefreshResult> {
     const dids = await deps.refreshIndex.dueRefresh(

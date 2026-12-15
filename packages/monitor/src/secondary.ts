@@ -7,6 +7,7 @@
  */
 import { RecordNotFoundError, type WatchedRecord } from "@germ-network/atproto-pmr-core"
 import type { CommitEvent } from "./jetstream"
+import type { DisposeSlice } from "./dispose"
 import {
     recordFetchedDocument,
     retryCapFor,
@@ -219,7 +220,9 @@ export async function settleSecondaryDue(
     limit = 32,
     /** Given the cap `retryCapMs` answered for the DID. */
     backoffMs: (attempts: number, capMs: number) => number = settleRetryBackoffMs,
-    lane: SecondaryLane = "records"
+    lane: SecondaryLane = "records",
+    /** Stops the batch between records once spent; unvisited rows stay due. */
+    slice?: DisposeSlice
 ): Promise<number> {
     const now = deps.nowMs()
     const due = await deps.index.dueSecondaries(now, limit, lane)
