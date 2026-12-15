@@ -226,7 +226,7 @@ describe("settle-batch mirror", () => {
         const s = everyoneStub("sm")
         await inObj(s, async (obj) => {
             stubDeclarations(obj)
-            stubNet(obj, {})
+            stubNet(obj, { repos: { [NEW]: new Error("getRepo failed") } })
             setEnv(obj, { GRAPH_MIRROR_BATCH: "1" })
             for (const did of ["did:plc:aaa", "did:plc:aab"]) {
                 sql(obj, "INSERT INTO interest (did, member) VALUES (?, 1)", did)
@@ -234,6 +234,9 @@ describe("settle-batch mirror", () => {
             await obj.owe(NEW, "3m1")
         })
         await alarm(s)
+        await inObj(s, async (obj) => {
+            expect(listingRow(obj, NEW)?.owner_listed_at ?? null).toBeNull()
+        })
         expect(await holders()).toContain(NEW)
         expect(await interest()).not.toContain("did:plc:aab")
     })
@@ -272,7 +275,10 @@ describe("settle-batch mirror", () => {
         const k = 3
         const limits = await inObj(s, async (obj) => {
             stubDeclarations(obj)
-            stubNet(obj, {})
+            const failing = Object.fromEntries(
+                Array.from({ length: k }, (_, i) => [`did:plc:k${i}`, new Error("getRepo failed")])
+            )
+            stubNet(obj, { repos: failing })
             setEnv(obj, {
                 GRAPH_STATEMENT_BUDGET: String(budget),
                 FOLLOW_LISTING_STATEMENT_RESERVE: String(reserve),
@@ -284,15 +290,14 @@ describe("settle-batch mirror", () => {
             const original = obj.dueMirror.bind(obj)
             obj.dueMirror = (limit, only) => {
                 if (only === undefined) seen.full.push(limit)
-                seen.settled = only.length
+                else seen.settled ||= only.length
                 return original(limit, only)
             }
             return seen
         })
         await alarm(s)
         expect(limits.settled).toBeGreaterThanOrEqual(k)
-        expect(limits.full[0]).toBeGreaterThan(0)
-        expect(limits.full[0]).toBeLessThanOrEqual(Math.floor((budget - 5 * limits.settled - reserve) / 5))
+        expect(limits.full[0]).toBe(Math.floor((budget - 5 * limits.settled - reserve) / 5))
     })
 
     it("a D1 failure in the settle-batch mirror leaves settle committed and the standing due for the next mirror", async () => {

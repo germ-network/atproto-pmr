@@ -146,10 +146,11 @@ describe("owner listing from getRepo", () => {
         const s = registeredStub("l")
         const limits = await inObj(s, async (obj) => {
             setEnv(obj, { GRAPH_MIRROR_BATCH: "200", GRAPH_STATEMENT_BUDGET: "1000" })
-            const seen: number[] = []
+            const seen = { full: [] as number[], settled: 0 }
             const original = obj.dueMirror.bind(obj)
             obj.dueMirror = (limit: number, only?: readonly string[]) => {
-                if (only === undefined) seen.push(limit)
+                if (only === undefined) seen.full.push(limit)
+                else seen.settled ||= only.length
                 return original(limit, only)
             }
             return { seen, obj }
@@ -157,9 +158,8 @@ describe("owner listing from getRepo", () => {
             await alarm(s)
             return seen
         })
-        // The settle batch draws on the same budget, so the cap is at most the reserve-free remainder.
-        expect(limits[0]).toBeGreaterThan(0)
-        expect(limits[0]).toBeLessThanOrEqual(120)
+        // The settle batch spends 5 statements per DID from the same budget before the mirror.
+        expect(limits.full[0]).toBe(120 - limits.settled)
     })
 
     it("a large verified repo drains across alarms and is served only after its sweep", async () => {
