@@ -9,7 +9,19 @@
 import { evictDurableObject } from "cloudflare:test"
 import { beforeEach, describe, expect, it } from "vitest"
 import type { MonitorIngest } from "../src/ingest-object"
-import { clearGraph, everyoneStub, inObj, rowsOf, sql } from "./listing-harness"
+import {
+    all,
+    alarm,
+    clearGraph,
+    db,
+    everyoneStub,
+    inObj,
+    listingRow,
+    rowsOf,
+    setEnv,
+    sql,
+    stubNet,
+} from "./listing-harness"
 
 beforeEach(clearGraph)
 
@@ -155,10 +167,146 @@ describe("live-first settle", () => {
 })
 
 describe("settle-batch mirror", () => {
-    it.todo("a declaration settled in a prompt pass reaches D1 interest and graph_holders before its listing completes")
-    it.todo("a declaration settled in a maintenance alarm reaches D1 in that alarm, ahead of the full mirror's DID order")
-    it.todo("a holder mirrored at settle is not served until its first listing completes")
-    it.todo("a settle batch whose DIDs did not change standing writes nothing to D1")
-    it.todo("a maintenance alarm's settle mirror and graph steps together stay within one statement budget")
-    it.todo("a D1 failure in the settle-batch mirror leaves settle committed and the standing due for the next mirror")
+    const NEW = "did:plc:newowner"
+    const KEY = "zQ3shXjHeiBuRCKmM3rH6dHDW95NPMPsQC2z1eK7cyJmnhqfw"
+    const promptPass = (obj: MonitorIngest) =>
+        (obj as unknown as { runPromptPass(nowMs: number): Promise<void> }).runPromptPass(Date.now())
+
+    const stubDeclarations = (obj: MonitorIngest) => {
+        const o = obj as unknown as Record<string, unknown>
+        o.fetchRecord = async () => ({ rev: "3m1", car: new Uint8Array([1]), source: "https://pds.invalid", signingKey: KEY })
+        o.verifyRecord = async (_did: string, record: { rev: string }) => ({
+            kind: "verified",
+            key: KEY,
+            rev: record.rev,
+            cid: "bafyreistub",
+        })
+    }
+    const holders = async () =>
+        (await all<{ did: string }>("SELECT did FROM graph_holders ORDER BY did")).map((r) => r.did)
+    const interest = async () =>
+        (await all<{ did: string }>("SELECT did FROM interest ORDER BY did")).map((r) => r.did)
+    const owners = async () =>
+        (await all<{ did: string }>("SELECT did FROM graph_owners ORDER BY did")).map((r) => r.did)
+
+    /** Wraps the object's D1 binding, counting the statements it is sent and optionally failing them. */
+    const meterD1 = (obj: MonitorIngest, fail = { on: false }) => {
+        const counted = { statements: 0 }
+        setEnv(obj, {
+            graph: new Proxy(db, {
+                get(target, prop) {
+                    if (prop === "batch") {
+                        return async (stmts: D1PreparedStatement[]) => {
+                            if (fail.on) throw new Error("d1 down")
+                            counted.statements += stmts.length
+                            return target.batch(stmts)
+                        }
+                    }
+                    const value = Reflect.get(target, prop, target)
+                    return typeof value === "function" ? value.bind(target) : value
+                },
+            }) as unknown as string,
+        })
+        return counted
+    }
+
+    it("a declaration settled in a prompt pass reaches D1 interest and graph_holders before its listing completes", async () => {
+        await inObj(everyoneStub("sm"), async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, { repos: { [NEW]: new Error("getRepo failed") } })
+            await obj.owe(NEW, "3m1")
+            await promptPass(obj)
+            expect(listingRow(obj, NEW)?.owner_listed_at ?? null).toBeNull()
+            expect(await holders()).toEqual([NEW])
+            expect(await interest()).toEqual([NEW])
+        })
+    })
+
+    it("a declaration settled in a maintenance alarm reaches D1 in that alarm, ahead of the full mirror's DID order", async () => {
+        const s = everyoneStub("sm")
+        await inObj(s, async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, {})
+            setEnv(obj, { GRAPH_MIRROR_BATCH: "1" })
+            for (const did of ["did:plc:aaa", "did:plc:aab"]) {
+                sql(obj, "INSERT INTO interest (did, member) VALUES (?, 1)", did)
+            }
+            await obj.owe(NEW, "3m1")
+        })
+        await alarm(s)
+        expect(await holders()).toContain(NEW)
+        expect(await interest()).not.toContain("did:plc:aab")
+    })
+
+    it("a holder mirrored at settle is not served until its first listing completes", async () => {
+        await inObj(everyoneStub("sm"), async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, { repos: { [NEW]: new Error("getRepo failed") } })
+            await obj.owe(NEW, "3m1")
+            await promptPass(obj)
+            expect(await holders()).toEqual([NEW])
+            expect((await obj.standingOf(NEW)).owner).toBe(false)
+            expect(await owners()).toEqual([])
+        })
+    })
+
+    it("a settle batch whose DIDs did not change standing writes nothing to D1", async () => {
+        await inObj(everyoneStub("sm"), async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, { repos: { [NEW]: new Error("getRepo failed") } })
+            const counted = meterD1(obj)
+            await obj.owe(NEW, "3m1")
+            await promptPass(obj)
+            expect(counted.statements).toBeGreaterThan(0)
+            counted.statements = 0
+            await obj.owe(NEW, "3m1")
+            await promptPass(obj)
+            expect(counted.statements).toBe(0)
+        })
+    })
+
+    it("a maintenance alarm's settle mirror and graph steps together stay within one statement budget", async () => {
+        const s = everyoneStub("sm")
+        const budget = 60
+        const reserve = 5
+        const k = 3
+        const limits = await inObj(s, async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, {})
+            setEnv(obj, {
+                GRAPH_STATEMENT_BUDGET: String(budget),
+                FOLLOW_LISTING_STATEMENT_RESERVE: String(reserve),
+                GRAPH_MIRROR_BATCH: "50",
+            })
+            for (let i = 0; i < 20; i++) sql(obj, "INSERT INTO interest (did, member) VALUES (?, 1)", `did:plc:m${i}`)
+            for (let i = 0; i < k; i++) await obj.owe(`did:plc:k${i}`, "3m1")
+            const seen = { full: [] as number[], settled: 0 }
+            const original = obj.dueMirror.bind(obj)
+            obj.dueMirror = (limit, only) => {
+                if (only === undefined) seen.full.push(limit)
+                seen.settled = only.length
+                return original(limit, only)
+            }
+            return seen
+        })
+        await alarm(s)
+        expect(limits.settled).toBeGreaterThanOrEqual(k)
+        expect(limits.full[0]).toBeGreaterThan(0)
+        expect(limits.full[0]).toBeLessThanOrEqual(Math.floor((budget - 5 * limits.settled - reserve) / 5))
+    })
+
+    it("a D1 failure in the settle-batch mirror leaves settle committed and the standing due for the next mirror", async () => {
+        await inObj(everyoneStub("sm"), async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, { repos: { [NEW]: new Error("getRepo failed") } })
+            const fail = { on: true }
+            meterD1(obj, fail)
+            await obj.owe(NEW, "3m1")
+            await promptPass(obj)
+            expect(await obj.revOf(NEW)).toBe("3m1")
+            expect(await holders()).toEqual([])
+            fail.on = false
+            expect((await obj.dueMirror(10, [NEW])).map((r) => r.now.did)).toEqual([NEW])
+        })
+    })
 })

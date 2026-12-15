@@ -1317,8 +1317,8 @@ export class MonitorIngest
                 return { outcome: "duplicate" }
             }
             // A new event is news about the DID: it ends any retry backoff.
-            // No held rev means a declaration seen live for a DID never
-            // settled here; it settles ahead of backlog and is never unmarked.
+            // No held rev means a live declaration from a DID not currently
+            // held: it is marked a first sighting and never unmarked.
             this.db.sql.exec(
                 "INSERT INTO pending (did, rev, attempts, not_before, owed_gen, owed_since_us, owed_at, selection_turn, first_sighting) " +
                     "VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?) " +
@@ -4703,8 +4703,13 @@ export class MonitorIngest
         }
     }
 
-    /** One bounded declaration dispatch with its own cooldown and progress accounting. */
-    private async settleDeclarationBatch(slice?: DisposeSlice): Promise<void> {
+    /**
+     * One bounded declaration dispatch with its own cooldown and progress
+     * accounting, then a D1 mirror of the DIDs it selected so their standing
+     * does not wait for the full mirror. Draws on `budget` when the caller
+     * shares one.
+     */
+    private async settleDeclarationBatch(slice?: DisposeSlice, budget?: StatementBudget): Promise<void> {
         const now = Date.now()
         if (this.cooldownUntilSync("declaration") > now) return
 
@@ -4744,6 +4749,17 @@ export class MonitorIngest
         const cutShort = slice !== undefined && slice.allowance(1) === 0
         if (pending.due && before === after && !cutShort) this.recordCooldownSync("declaration", Date.now())
         else this.clearCooldownSync("declaration")
+        if (selectedDids.length === 0) return
+        const mirrorBudget = budget ?? statementBudget(selectedDids.length * MIRROR_STATEMENTS_PER_DID)
+        try {
+            await mirrorGraph(
+                this.graphDeps(mirrorBudget).deps,
+                Math.min(selectedDids.length, Math.floor(mirrorBudget.remaining / MIRROR_STATEMENTS_PER_DID)),
+                selectedDids
+            )
+        } catch (err) {
+            console.error("monitor: settle mirror failed", errorKind(err))
+        }
     }
 
     private settleBatch(): number {
@@ -6014,7 +6030,7 @@ export class MonitorIngest
                 console.error("monitor: evidence refresh sweep failed", errorKind(err))
             }
             try {
-                await this.settleDeclarationBatch(this.stepSlice())
+                await this.settleDeclarationBatch(this.stepSlice(), budget)
             } catch (err) {
                 console.error("monitor: settle failed", errorKind(err))
             }
