@@ -135,6 +135,17 @@ describe("live-first settle", () => {
         })
     })
 
+    it("a first sighting the cap left out is selected in the next batch", async () => {
+        await inObj(everyoneStub("lf"), async (obj) => {
+            await backlog(obj, 4)
+            await live(obj, 7)
+            const first = await due(obj, 8)
+            const left = Array.from({ length: 7 }, (_, i) => `did:plc:n${i}`).filter((d) => !first.includes(d))
+            expect(left).toHaveLength(1)
+            expect(await due(obj, 8)).toContain(left[0])
+        })
+    })
+
     it("backlog in turn order fills slots first sightings leave unused", async () => {
         await inObj(everyoneStub("lf"), async (obj) => {
             await backlog(obj, 8)
@@ -298,6 +309,21 @@ describe("settle-batch mirror", () => {
         await alarm(s)
         expect(limits.settled).toBeGreaterThanOrEqual(k)
         expect(limits.full[0]).toBe(Math.floor((budget - 5 * limits.settled - reserve) / 5))
+    })
+
+    it("a settle batch mirrors only what the remaining budget affords and leaves the rest due", async () => {
+        const s = everyoneStub("sm")
+        await inObj(s, async (obj) => {
+            stubDeclarations(obj)
+            stubNet(obj, { repos: Object.fromEntries([0, 1, 2].map((i) => [`did:plc:k${i}`, new Error("getRepo failed")])) })
+            setEnv(obj, { GRAPH_STATEMENT_BUDGET: "12", FOLLOW_LISTING_STATEMENT_RESERVE: "0" })
+            for (let i = 0; i < 3; i++) await obj.owe(`did:plc:k${i}`, "3m1")
+        })
+        await alarm(s)
+        expect(await holders()).toEqual(["did:plc:k0", "did:plc:k1"])
+        await inObj(s, async (obj) => {
+            expect((await obj.dueMirror(10, ["did:plc:k2"])).map((r) => r.now.did)).toEqual(["did:plc:k2"])
+        })
     })
 
     it("a D1 failure in the settle-batch mirror leaves settle committed and the standing due for the next mirror", async () => {

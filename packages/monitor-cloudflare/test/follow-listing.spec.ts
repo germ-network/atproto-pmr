@@ -143,23 +143,23 @@ describe("owner listing from getRepo", () => {
     })
 
     it("the graph mirror is capped to leave FOLLOW_LISTING_STATEMENT_RESERVE", async () => {
+        // Earlier tests' directory keys would be joined and settled in this alarm, spending budget.
+        for (const { name } of (await testEnv.pmrDirectory.list()).keys) await testEnv.pmrDirectory.delete(name)
         const s = registeredStub("l")
         const limits = await inObj(s, async (obj) => {
             setEnv(obj, { GRAPH_MIRROR_BATCH: "200", GRAPH_STATEMENT_BUDGET: "1000" })
-            const seen = { full: [] as number[], settled: 0 }
+            const seen: number[] = []
             const original = obj.dueMirror.bind(obj)
             obj.dueMirror = (limit: number, only?: readonly string[]) => {
-                if (only === undefined) seen.full.push(limit)
-                else seen.settled ||= only.length
+                if (only === undefined) seen.push(limit)
                 return original(limit, only)
             }
-            return { seen, obj }
-        }).then(async ({ seen }) => {
+            return seen
+        }).then(async (seen) => {
             await alarm(s)
             return seen
         })
-        // The settle batch spends 5 statements per DID from the same budget before the mirror.
-        expect(limits.full[0]).toBe(120 - limits.settled)
+        expect(limits[0]).toBe(120)
     })
 
     it("a large verified repo drains across alarms and is served only after its sweep", async () => {
