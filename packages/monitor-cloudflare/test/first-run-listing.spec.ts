@@ -657,3 +657,42 @@ describe("first-owner pass — prompt wake", () => {
         })
     })
 })
+
+describe("first-owner pass — flapping", () => {
+    /** NEW is served, loses ownership, and regains it; its wake is cleared first so only the regain can set it. */
+    const lostAndRegained = async (obj: MonitorIngest) => {
+        await obj.register(NEW)
+        stubNet(obj, { repos: { [NEW]: entriesOf(1) } })
+        await step(obj)
+        expect((await obj.standingOf(NEW)).owner).toBe(true)
+        await obj.setRegistered(NEW, false, Date.now())
+        sql(obj, "DELETE FROM meta WHERE k = 'first_listing_at'")
+        await obj.register(NEW)
+    }
+
+    it("an owner that regains ownership within the reflip window is not a first owner listing", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await lostAndRegained(obj)
+            expect((await obj.dueListings(Date.now(), 10)).map((l) => l.did)).toEqual([NEW])
+            expect(await obj.dueListings(Date.now(), 10, true)).toEqual([])
+        })
+    })
+
+    it("regaining ownership within the reflip window requests no first-listing wake", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await lostAndRegained(obj)
+            expect(meta(obj, "first_listing_at")).toBeUndefined()
+        })
+    })
+
+    it("an owner that regains ownership after the reflip window is a first owner listing again", async () => {
+        const s = registeredStub("fr")
+        await inObj(s, async (obj) => {
+            await lostAndRegained(obj)
+            sql(obj, "UPDATE listings SET owner_lost_at = ? WHERE did = ?", Date.now() - 700_000, NEW)
+            expect((await obj.dueListings(Date.now(), 10, true)).map((l) => l.did)).toEqual([NEW])
+        })
+    })
+})

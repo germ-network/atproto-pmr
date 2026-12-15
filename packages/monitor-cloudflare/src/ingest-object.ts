@@ -266,6 +266,8 @@ const LISTING_PAGE_SIZE = 100
 const FIRST_LISTING_PAGES = 20
 /** Owner repos one maintenance alarm's first-owner pass fetches. */
 const FIRST_LISTING_REPOS_MAINTENANCE = 2
+/** How long after losing a graph a DID regaining it is kept off the first-owner fast path. */
+const FIRST_LISTING_REFLIP_MS = 600_000
 /** Statements maintenance's first-owner step may spend, leaving the shared steps their budget during a burst. */
 const FIRST_LISTING_MAINTENANCE_RESERVE = 150
 /** Owner repos one prompt pass fetches: it delays the next pass's key drain and settle, so it is kept to one. */
@@ -743,6 +745,13 @@ export class MonitorIngest
                     .toArray().length === 0
             ) {
                 this.db.sql.exec("ALTER TABLE listings ADD COLUMN progress_collection TEXT")
+            }
+            if (
+                this.db.sql
+                    .exec("SELECT 1 FROM pragma_table_info('listings') WHERE name = 'owner_lost_at'")
+                    .toArray().length === 0
+            ) {
+                this.db.sql.exec("ALTER TABLE listings ADD COLUMN owner_lost_at INTEGER")
             }
             if (
                 this.db.sql
@@ -1551,10 +1560,19 @@ export class MonitorIngest
         const owns = this.ownsSync(did)
         if (owns === ownedBefore) return
         if (!owns) {
-            this.db.sql.exec("UPDATE listings SET owner_listed_at = NULL WHERE did = ?", did)
+            this.db.sql.exec("UPDATE listings SET owner_listed_at = NULL, owner_lost_at = ?2 WHERE did = ?1", did, atMs)
         }
         if (want) this.queueListingSync(did, atMs, "ownership")
-        if (owns) this.requestFirstListingSync(Date.now())
+        if (owns && !this.lostRecentlySync(did, atMs)) this.requestFirstListingSync(Date.now())
+    }
+
+    /** Whether `did` lost ownership of a graph within the reflip window before `atMs`, so a toggling declaration is not given the fast path each time. */
+    private lostRecentlySync(did: string, atMs: number): boolean {
+        return (
+            this.db.sql
+                .exec("SELECT 1 FROM listings WHERE did = ? AND owner_lost_at > ?", did, atMs - FIRST_LISTING_REFLIP_MS)
+                .toArray().length > 0
+        )
     }
 
     /** Wake a prompt pass to list a new owner; an earlier request stands. Never `now`, so a manual alarm still runs maintenance. */
@@ -3488,7 +3506,8 @@ export class MonitorIngest
             this.interestPolicy() === "registered"
                 ? "EXISTS (SELECT 1 FROM interest i WHERE i.did = q.did AND i.registered = 1)"
                 : "EXISTS (SELECT 1 FROM holder_state h WHERE h.did = q.did AND h.state = 'held')"
-        return `AND l.owner_listed_at IS NULL AND ${owns} `
+        const reflipBefore = Math.floor(Date.now() - FIRST_LISTING_REFLIP_MS)
+        return `AND l.owner_listed_at IS NULL AND (l.owner_lost_at IS NULL OR l.owner_lost_at <= ${reflipBefore}) AND ${owns} `
     }
 
     /**
